@@ -1,4 +1,4 @@
-﻿//! 设置窗口：左侧多标签导航（常规设置 / 图标管理 / 扫描刷新 / 鼠标手势 / 关于），
+﻿//! 设置窗口：左侧多标签导航（图标管理 / 常规设置 / 扫描刷新 / 鼠标手势 / 关于），
 //! 所有修改实时生效并持久化，支持大类分组 + 右侧树形展开管理应用、网格行列与图标档位调节。
 
 mod about;
@@ -372,8 +372,8 @@ impl Dlg {
         let tab_gap = s(6.0);
         let tab_top0 = header_h + s(10.0);
         let tabs = [
-            (Tab::General, RECT { left: s(12.0), top: tab_top0, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h }, "常规设置"),
-            (Tab::Folders, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap), right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 2 + tab_gap }, "图标管理"),
+            (Tab::Folders, RECT { left: s(12.0), top: tab_top0, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h }, "图标管理"),
+            (Tab::General, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap), right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 2 + tab_gap }, "常规设置"),
             (Tab::Refresh, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 2, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 3 + tab_gap * 2 }, "扫描刷新"),
             (Tab::Gestures, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 3, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 4 + tab_gap * 3 }, "鼠标手势"),
             (Tab::About, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 4, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 5 + tab_gap * 4 }, "关于"),
@@ -1303,8 +1303,9 @@ impl Dlg {
     }
 }
 
+/// 从常规入口打开设置时，默认显示图标管理，方便直接调整启动台图标。
 pub fn open(app: &mut App) {
-    open_tab(app, Tab::General);
+    open_tab(app, Tab::Folders);
 }
 
 pub fn open_gestures(app: &mut App) {
@@ -2789,6 +2790,10 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 dlg.rebuild_fonts();
                 dlg.sync_search_edit_pos();
+                // 首次打开时加载图标管理列表中的可见图标，无需再次切换标签。
+                if dlg.tab == Tab::Folders {
+                    dlg.request_visible_app_icons(app, &dlg.layout());
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
