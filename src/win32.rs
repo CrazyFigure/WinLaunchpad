@@ -242,11 +242,20 @@ pub fn enable_rounded_window(hwnd: HWND) {
     }
 }
 
+/// 在当前进程仍持有前台权限时放行后续被启动或唤醒的进程切换前台窗口，避免新软件被旧窗口遮挡。
+pub fn allow_foreground_handoff() {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
 /// 在资源管理器中选中文件或打开目录/链接。
 pub fn open_shell_path(verb: &str, file: &str, params: Option<&str>) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    allow_foreground_handoff();
     unsafe {
         let wv = wide(verb);
         let wf = wide(file);
@@ -428,8 +437,8 @@ pub fn shell_execute_unelevated(
 ) -> Result<(), String> {
     use windows::core::{Interface, BSTR, VARIANT};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IServiceProvider, CLSCTX_ALL,
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, IDispatch,
+        CoAllowSetForegroundWindow, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        IServiceProvider, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, IDispatch,
     };
     use windows::Win32::UI::Shell::{
         IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
@@ -460,6 +469,8 @@ pub fn shell_execute_unelevated(
             let folder_view: IShellFolderViewDual = bg.cast()?;
             let app_disp = folder_view.Application()?;
             let shell_dispatch: IShellDispatch2 = app_disp.cast()?;
+            // 通过 COM 代理向 Explorer 传递前台激活权限，避免拉起的程序被原窗口压在底层
+            let _ = CoAllowSetForegroundWindow(&shell_dispatch, None);
             shell_dispatch.ShellExecute(
                 &BSTR::from(file),
                 &VARIANT::from(args.unwrap_or("")),

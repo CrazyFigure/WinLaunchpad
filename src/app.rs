@@ -68,6 +68,7 @@ const TIMER_TOOLTIP: usize = 3;
 const TIMER_AUTO_SCAN: usize = 4;
 const TIMER_AUTO_UPDATE: usize = 5;
 const TIMER_DRAG_EDGE: usize = 6;
+const TIMER_LAUNCH_HIDE: usize = 7;
 const SHOW_SCAN_THROTTLE_SECS: u64 = 5;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FADE_DURATION_MS: f32 = 135.0;
@@ -603,6 +604,7 @@ pub struct App {
     pub hotkey: HotkeySpec,
     pub hotkey_active: bool,
     pub visible: bool,
+    launching_hide: bool,
     pub fading: bool,
     pub alpha: u8,
     pub modal: u32,
@@ -712,6 +714,7 @@ impl App {
             hotkey: HotkeySpec::default(),
             hotkey_active: false,
             visible: false,
+            launching_hide: false,
             fading: false,
             alpha: 255,
             modal: 0,
@@ -1227,7 +1230,7 @@ impl App {
                 // 同一会话内同一版本仅主动弹窗提醒一次，避免周期检测重复打扰。
                 if self.auto_notified_version.as_deref() != Some(version.as_str()) && !popup_open {
                     self.auto_notified_version = Some(version);
-                    if self.visible {
+                    if self.visible || self.launching_hide {
                         self.pending_update_popup = true;
                     } else {
                         crate::update_dialog::open(self, bundle);
@@ -1671,11 +1674,17 @@ impl App {
         if self.exiting {
             return;
         }
+        launch::bump_launch_seq();
         if let Some(t) = &mut self.tray {
             t.close_menu();
         }
         self.in_menu = false;
         unsafe {
+            if self.launching_hide {
+                let _ = KillTimer(self.hwnd, TIMER_LAUNCH_HIDE);
+                self.launching_hide = false;
+            }
+            self.set_click_through(false);
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -1702,6 +1711,7 @@ impl App {
             self.refresh_search_brush();
             self.renderer.ensure_target(self.hwnd, w as u32, h as u32, self.scale);
             self.visible = true;
+            launch::set_app_visible(true);
             self.alpha = 0;
             self.fading = false;
             self.fade_start = None;
@@ -1824,10 +1834,24 @@ impl App {
         }
     }
 
-    pub fn hide(&mut self) {
-        if !self.visible {
+    fn set_click_through(&self, enabled: bool) {
+        if self.hwnd.is_invalid() {
             return;
         }
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let next = if enabled {
+                ex | WS_EX_TRANSPARENT.0
+            } else {
+                ex & !WS_EX_TRANSPARENT.0
+            };
+            if next != ex {
+                let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+            }
+        }
+    }
+
+    fn reset_interactive_state(&mut self) {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_FADE);
             let _ = KillTimer(self.hwnd, TIMER_SLIDE);
@@ -1839,44 +1863,53 @@ impl App {
                 self.icon_drag = None;
                 let _ = ReleaseCapture();
             }
-            self.fading = false;
-            self.fade_start = None;
+        }
+        self.fading = false;
+        self.fade_start = None;
+        self.alpha = 255;
+        self.context_menu = None;
+        self.menu_app_target = None;
+        self.menu_folder_target = None;
+        self.open_folder_id = None;
+        self.folder_page = 0;
+        self.folder_hover = None;
+        self.pressed_folder = None;
+        self.folder_selected = None;
+        self.tip_pending = None;
+        self.tip_visible = None;
+        self.slide_x = 0.0;
+        self.slide_vx = 0.0;
+        self.slide_anim = false;
+        self.slide_neighbor = None;
+        self.drag_base_x = 0.0;
+        self.drag_samples.clear();
+        self.selected = None;
+        self.hover = None;
+        self.pressed = None;
+        self.pressed_cell = None;
+    }
+
+    fn finish_hide_window(&mut self, allow_update_popup: bool) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_LAUNCH_HIDE);
+            self.launching_hide = false;
             self.visible = false;
-            self.alpha = 255;
-            self.context_menu = None;
-            self.menu_app_target = None;
-            self.menu_folder_target = None;
-            self.open_folder_id = None;
-            self.folder_page = 0;
-            self.folder_hover = None;
-            self.pressed_folder = None;
-            self.folder_selected = None;
-            self.tip_pending = None;
-            self.tip_visible = None;
-            self.slide_x = 0.0;
-            self.slide_vx = 0.0;
-            self.slide_anim = false;
-            self.slide_neighbor = None;
-            self.drag_base_x = 0.0;
-            self.drag_samples.clear();
+            launch::set_app_visible(false);
             self.sync_hi_res_timer();
+            self.set_click_through(false);
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             if !self.query().is_empty() {
                 let _ = SetWindowTextW(self.edit, w!(""));
             }
             self.edit_composing = false;
-            self.selected = None;
-            self.hover = None;
-            self.pressed = None;
-            self.pressed_cell = None;
             if let Some(icons) = &self.icons {
                 icons.clear();
             }
             self.edit_target.release();
             self.renderer.release_target();
         }
-        if self.pending_update_popup {
+        if allow_update_popup && self.pending_update_popup {
             self.pending_update_popup = false;
             if self.settings.auto_check_update {
                 if let Some(bundle) = self.available_update.clone() {
@@ -1884,6 +1917,49 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 启动应用前先放行前台切换权限，并置为全透明点击穿透且撤出 TOPMOST，
+    /// 让新拉起的窗口直接从启动台接管前台而不先唤醒下方旧窗口；150ms 后或失焦时自动彻底隐藏。
+    fn begin_hide_for_launch(&mut self) {
+        allow_foreground_handoff();
+        launch::set_app_visible(false);
+        if !self.visible {
+            return;
+        }
+        self.reset_interactive_state();
+        self.visible = false;
+        self.launching_hide = true;
+        self.sync_hi_res_timer();
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 0, LWA_ALPHA);
+            self.set_click_through(true);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetTimer(self.hwnd, TIMER_LAUNCH_HIDE, 150, None);
+        }
+    }
+
+    fn finish_launch_hide(&mut self) {
+        if !self.launching_hide {
+            return;
+        }
+        self.finish_hide_window(false);
+    }
+
+    pub fn hide(&mut self) {
+        if !self.visible && !self.launching_hide {
+            return;
+        }
+        self.reset_interactive_state();
+        self.finish_hide_window(true);
     }
 
     /// 始终保持搜索 EDIT 全宽，防止首字滚动截断并确保鼠标悬停显示竖线光标。
@@ -1945,6 +2021,33 @@ impl App {
         }
     }
 
+    fn dispatch_entry_launch(&mut self, entry: AppEntry) {
+        let seq = launch::bump_launch_seq();
+        let pre_snapshot = launch::capture_window_snapshot(self.hwnd);
+        let hwnd = self.hwnd.0 as isize;
+        self.begin_hide_for_launch();
+        launch::launch_async_with_context(
+            entry.clone(),
+            seq,
+            hwnd,
+            pre_snapshot,
+            move |r| {
+                if let Err(e) = r {
+                    let hwnd = HWND(hwnd as *mut _);
+                    let msg = format!("无法启动「{}」：{}", entry.name, e);
+                    unsafe {
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_APP_LAUNCH,
+                            WPARAM(0),
+                            LPARAM(Box::into_raw(Box::new(msg)) as isize),
+                        );
+                    }
+                }
+            },
+        );
+    }
+
     fn launch_visible_item(&mut self, item: &VisibleItem) {
         let entry = item.entry.clone();
         let valid = item.valid;
@@ -1956,22 +2059,7 @@ impl App {
             ));
             return;
         }
-        let hwnd = self.hwnd.0 as isize;
-        self.hide();
-        launch::launch_async(entry.clone(), move |r| {
-            let hwnd = HWND(hwnd as *mut _);
-            if let Err(e) = r {
-                let msg = format!("无法启动「{}」：{}", entry.name, e);
-                unsafe {
-                    let _ = PostMessageW(
-                        hwnd,
-                        WM_APP_LAUNCH,
-                        WPARAM(0),
-                        LPARAM(Box::into_raw(Box::new(msg)) as isize),
-                    );
-                }
-            }
-        });
+        self.dispatch_entry_launch(entry);
     }
 
     fn open_folder(&mut self, folder_id: String) {
@@ -2056,8 +2144,18 @@ impl App {
         if target.starts_with("shell:") {
             return;
         }
-        self.hide();
-        open_shell_path("open", "explorer.exe", Some(&format!("/select,\"{target}\"")));
+        let explorer_entry = AppEntry {
+            id: "open_location".into(),
+            name: "文件资源管理器".into(),
+            source: Source::Manual,
+            target: "explorer.exe".into(),
+            args: format!("/select,\"{target}\""),
+            aliases: Vec::new(),
+            icon_key: String::new(),
+            folder_id: String::new(),
+            folder_name: String::new(),
+        };
+        self.dispatch_entry_launch(explorer_entry);
     }
 
     /// 新建文件夹并自动跳转到该文件夹所在分页。
@@ -2655,6 +2753,7 @@ impl App {
             let _ = KillTimer(self.hwnd, TIMER_AUTO_SCAN);
             let _ = KillTimer(self.hwnd, TIMER_AUTO_UPDATE);
             let _ = KillTimer(self.hwnd, TIMER_DRAG_EDGE);
+            let _ = KillTimer(self.hwnd, TIMER_LAUNCH_HIDE);
         }
         if let Some(mut w) = self.watcher.take() {
             w.stop();
@@ -2935,8 +3034,12 @@ impl App {
                 LRESULT(0)
             }
             WM_ACTIVATE => {
-                if loword(wparam.0) as u32 == WA_INACTIVE && self.visible && self.modal == 0 && !self.in_menu {
-                    self.hide();
+                if loword(wparam.0) as u32 == WA_INACTIVE && self.modal == 0 && !self.in_menu {
+                    if self.visible {
+                        self.hide();
+                    } else if self.launching_hide {
+                        self.finish_launch_hide();
+                    }
                 }
                 LRESULT(0)
             }
@@ -3055,6 +3158,9 @@ impl App {
                             }
                         }
                     }
+                    TIMER_LAUNCH_HIDE => {
+                        self.finish_launch_hide();
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -3148,6 +3254,7 @@ impl App {
                 LRESULT(0)
             }
             WM_APP_LAUNCH => {
+                self.finish_launch_hide();
                 let m = unsafe { *Box::from_raw(lparam.0 as *mut String) };
                 self.show_error(&m);
                 LRESULT(0)
@@ -3734,6 +3841,9 @@ impl App {
 
     /// 编辑框按键与输入法事件处理（子类化）。在有搜索文本且未选中图标时保留 ←/→ 光标移动能力。
     pub fn edit_key(&mut self, msg: u32, wparam: WPARAM, _lparam: LPARAM) -> bool {
+        if !self.visible {
+            return matches!(msg, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN);
+        }
         unsafe {
             if msg == WM_IME_STARTCOMPOSITION {
                 self.edit_composing = true;

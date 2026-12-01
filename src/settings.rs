@@ -3381,7 +3381,8 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                     }
                                     _ => app.store.dir.to_string_lossy().into_owned(),
                                 };
-                                // 先收起启动台并关闭置顶设置窗口，避免遮挡新打开的浏览器或资源管理器窗口。
+                                // 先放行前台切换权限并收起启动台、关闭置顶设置窗口，避免遮挡新打开的浏览器或资源管理器窗口。
+                                crate::win32::allow_foreground_handoff();
                                 app.dismiss_for_external();
                                 let _ = DestroyWindow(hwnd);
                                 open_shell_path("open", &target, None);
