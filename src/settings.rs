@@ -30,8 +30,8 @@ use crate::hotkey::{self, HotkeySpec};
 use crate::icons::IconWorker;
 use crate::startup;
 use crate::ui::{
-    draw_button, draw_checkbox, draw_gesture_glyph, draw_scrollbar, draw_text, draw_toggle,
-    make_font, measure_text, rgb, BtnStyle, CheckState, DibTarget, GestureGlyph, Surface,
+    draw_button, draw_checkbox, draw_gesture_glyph, draw_text, draw_toggle,
+    make_font, measure_text, rgb, BtnStyle, CheckState, DibTarget, GestureGlyph, Scrollbar, Surface,
     TextAlign, TooltipPopup,
 };
 use crate::win32::*;
@@ -109,6 +109,20 @@ fn collect_checked_items(scan_entries: &[AppEntry], settings: &crate::config::Se
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollArea {
+    Categories,
+    Apps,
+    Changelog,
+}
+
+/// 记录正在拖动的列表和滑块内的抓取位置。
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    area: ScrollArea,
+    anchor: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     None,
     DragBar,
@@ -116,6 +130,7 @@ enum Hit {
     Tab(Tab),
     Rescan,
     CheckExpired,
+    Scrollbar(ScrollArea),
     // 常规设置
     HkModify,
     HkDefault,
@@ -205,6 +220,7 @@ struct Dlg {
     about: about::State,
     hover: Hit,
     pressed: Hit,
+    scroll_drag: Option<ScrollDrag>,
     tip_pending: Option<(Hit, RECT, String)>,
     tip_popup: TooltipPopup,
 }
@@ -305,6 +321,28 @@ struct Layout {
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// 在指针进入控件或拖动结束后重新监听离开窗口的消息。
+fn track_mouse_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe { let _ = TrackMouseEvent(&mut tme); }
+}
+
+impl ScrollArea {
+    /// 定位当前列表的滚动轨道，右栏各列表模式共用一条轨道。
+    fn track(self, l: &Layout) -> RECT {
+        match self {
+            Self::Categories => l.folder_scroll_rc,
+            Self::Apps => l.app_scroll_rc,
+            Self::Changelog => l.about.scrollbar_track(),
+        }
+    }
 }
 
 impl Dlg {
@@ -1043,6 +1081,62 @@ impl Dlg {
         (row, del)
     }
 
+    /// 用各列表实际可见的行数或像素高度计算滑块。
+    fn scrollbar(&self, l: &Layout, area: ScrollArea) -> Option<(Scrollbar, usize)> {
+        let (offset, total, visible) = match area {
+            ScrollArea::Categories => (self.cat_scroll, self.categories.len(), l.folder_vis),
+            ScrollArea::Apps if self.show_expired => (self.expired_scroll, self.expired_list.len(), l.exp_vis),
+            ScrollArea::Apps => (self.app_scroll, self.tree_rows.len(), l.app_vis),
+            ScrollArea::Changelog => self.about.scroll_metrics(&l.about, self.target.mem_dc, self.font_body),
+        };
+        Scrollbar::new(area.track(l), total, visible, self.scale).map(|bar| (bar, offset))
+    }
+
+    /// 只有存在滑块的轨道可以接收鼠标，并优先于相邻列表行。
+    fn scrollbar_at(&self, l: &Layout, x: i32, y: i32) -> Option<ScrollArea> {
+        let areas: &[ScrollArea] = match self.tab {
+            Tab::Folders => &[ScrollArea::Categories, ScrollArea::Apps],
+            Tab::About => &[ScrollArea::Changelog],
+            _ => &[],
+        };
+        areas.iter().copied().find(|&area| {
+            inside(&area.track(l), x, y) && self.scrollbar(l, area).is_some()
+        })
+    }
+
+    /// 拖动时保持高亮，即使指针已移出轨道。
+    fn scrollbar_highlighted(&self, area: ScrollArea) -> bool {
+        self.hover == Hit::Scrollbar(area) || self.scroll_drag.is_some_and(|drag| drag.area == area)
+    }
+
+    /// 页面变化或捕获被取消时清除拖动状态，再由消息处理方释放鼠标捕获。
+    fn clear_scroll_drag(&mut self) -> bool {
+        if self.scroll_drag.take().is_none() {
+            return false;
+        }
+        self.hover = Hit::None;
+        true
+    }
+
+    /// 把滑块位置写回正在操作的列表，并为新进入可视区的应用请求图标。
+    fn update_scroll_drag(&mut self, app: &mut App, l: &Layout, drag: ScrollDrag, y: i32) -> bool {
+        let Some((bar, current)) = self.scrollbar(l, drag.area) else { return false };
+        let offset = bar.dragged_offset(y, drag.anchor, current);
+        if offset == current {
+            return false;
+        }
+        match drag.area {
+            ScrollArea::Categories => self.cat_scroll = offset,
+            ScrollArea::Apps if self.show_expired => self.expired_scroll = offset,
+            ScrollArea::Apps => {
+                self.app_scroll = offset;
+                self.request_visible_app_icons(app, l);
+            }
+            ScrollArea::Changelog => self.about.set_scroll_offset(offset),
+        }
+        true
+    }
+
     fn hit_test(&self, l: &Layout, x: i32, y: i32) -> Hit {
         if inside(&l.close_btn, x, y) {
             return Hit::Close;
@@ -1060,6 +1154,9 @@ impl Dlg {
             if inside(&l.expired_btn, x, y) {
                 return Hit::CheckExpired;
             }
+        }
+        if let Some(area) = self.scrollbar_at(l, x, y) {
+            return Hit::Scrollbar(area);
         }
         match self.tab {
             Tab::General => {
@@ -1367,6 +1464,7 @@ fn open_tab(app: &mut App, initial_tab: Tab) {
             },
             hover: Hit::None,
             pressed: Hit::None,
+            scroll_drag: None,
             tip_pending: None,
             tip_popup: TooltipPopup::default(),
         });
@@ -1786,6 +1884,14 @@ fn paint_dlg(dlg: &mut Dlg, app: &App) {
         Tab::Gestures => paint_tab_gestures(dlg, app, &l, &mut sf, dc, s),
         Tab::About => about::paint(dlg, app, &l.about, &mut sf, dc),
     }
+    // 图标管理的三种右栏列表共用同一个滑块，统一在列表内容绘制完后叠加。
+    if dlg.tab == Tab::Folders {
+        for area in [ScrollArea::Categories, ScrollArea::Apps] {
+            if let Some((bar, offset)) = dlg.scrollbar(&l, area) {
+                bar.draw(&mut sf, offset, dlg.scrollbar_highlighted(area));
+            }
+        }
+    }
 
     // 窗口外框线
     sf.stroke_rrect(&RECT { left: 0, top: 0, right: l.w, bottom: l.h }, 10.0 * s, (1.0 * s).max(1.0), rgb(0xD1D5DB, 1.0));
@@ -2065,7 +2171,6 @@ fn paint_tab_folders(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: win
         }
     }
     sf.set_clip(None);
-    draw_scrollbar(sf, &l.folder_scroll_rc, dlg.categories.len(), l.folder_vis, dlg.cat_scroll, false, s);
 
     // 右栏卡片：过期图标检测 或 当前大类下的应用/树形列表
     sf.fill_rrect(&l.right_pane, 10.0 * s, rgb(0xFFFFFF, 1.0));
@@ -2117,7 +2222,6 @@ fn paint_tab_folders(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: win
                 draw_button(sf, dc, &del, "删除", dlg.font_sub, BtnStyle::DangerGhost, dlg.hover == Hit::ExpiredDeleteOne(idx), dlg.pressed == Hit::ExpiredDeleteOne(idx), s);
             }
             sf.set_clip(None);
-            draw_scrollbar(sf, &l.app_scroll_rc, dlg.expired_list.len(), l.exp_vis, dlg.expired_scroll, false, s);
         }
         return;
     }
@@ -2252,7 +2356,6 @@ fn paint_tab_folders(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: win
                 }
             }
             sf.set_clip(None);
-            draw_scrollbar(sf, &l.app_scroll_rc, dlg.tree_rows.len(), l.app_vis, dlg.app_scroll, false, s);
         }
         return;
     }
@@ -2374,7 +2477,6 @@ fn paint_tab_folders(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: win
                 }
             }
             sf.set_clip(None);
-            draw_scrollbar(sf, &l.app_scroll_rc, dlg.tree_rows.len(), l.app_vis, dlg.app_scroll, false, s);
         }
     }
 }
@@ -2808,6 +2910,10 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let _ = InvalidateRect(hwnd, None, false);
                 } else {
                     dlg.cancel_tooltip();
+                    if dlg.clear_scroll_drag() {
+                        let _ = ReleaseCapture();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
                 LRESULT(0)
             }
@@ -2829,6 +2935,9 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             WM_APP_SELECT_GESTURES_TAB => {
                 dlg.cancel_tooltip();
+                if dlg.clear_scroll_drag() {
+                    let _ = ReleaseCapture();
+                }
                 dlg.tab = Tab::Gestures;
                 dlg.capture_hk = false;
                 dlg.hk_msg = None;
@@ -2838,6 +2947,9 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             WM_DPICHANGED => {
                 dlg.cancel_tooltip();
+                if dlg.clear_scroll_drag() {
+                    let _ = ReleaseCapture();
+                }
                 let new = lparam.0 as *const RECT;
                 let r = *new;
                 let dpi = hiword(wparam.0) as u32;
@@ -2890,17 +3002,18 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let l = dlg.layout();
                 let x = get_x_lparam(lparam.0);
                 let y = get_y_lparam(lparam.0);
+                // 捕获后仅用纵坐标拖动，即使指针已经移出轨道或窗口。
+                if let Some(drag) = dlg.scroll_drag {
+                    if dlg.update_scroll_drag(app, &l, drag, y) {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
                 let hit = dlg.hit_test(&l, x, y);
                 update_tip(dlg, app, &l, hit);
                 if hit != dlg.hover {
                     dlg.hover = hit;
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
+                    track_mouse_leave(hwnd);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
@@ -2915,6 +3028,9 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
+                if dlg.scroll_drag.is_some() {
+                    return LRESULT(0);
+                }
                 if dlg.tab == Tab::About {
                     let l = dlg.layout();
                     let mut pt = POINT { x: get_x_lparam(lparam.0), y: get_y_lparam(lparam.0) };
@@ -2954,6 +3070,19 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let y = get_y_lparam(lparam.0);
                 let hit = dlg.hit_test(&l, x, y);
                 dlg.cancel_tooltip();
+                // 轨道与滑块单独处理，避免这次按键在释放时触发列表行或按钮。
+                if let Hit::Scrollbar(area) = hit {
+                    if let Some((bar, offset)) = dlg.scrollbar(&l, area) {
+                        let drag = ScrollDrag { area, anchor: bar.drag_anchor(offset, y) };
+                        dlg.pressed = Hit::None;
+                        dlg.hover = hit;
+                        dlg.scroll_drag = Some(drag);
+                        let _ = SetCapture(hwnd);
+                        dlg.update_scroll_drag(app, &l, drag, y);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
                 if hit == Hit::DragBar {
                     let _ = ReleaseCapture();
                     let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
@@ -2965,6 +3094,19 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                if let Some(drag) = dlg.scroll_drag.take() {
+                    let l = dlg.layout();
+                    let x = get_x_lparam(lparam.0);
+                    let y = get_y_lparam(lparam.0);
+                    dlg.update_scroll_drag(app, &l, drag, y);
+                    let _ = ReleaseCapture();
+                    dlg.hover = dlg.hit_test(&l, x, y);
+                    if dlg.hover != Hit::None {
+                        track_mouse_leave(hwnd);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
                 let _ = ReleaseCapture();
                 let l = dlg.layout();
                 let hit = dlg.hit_test(&l, get_x_lparam(lparam.0), get_y_lparam(lparam.0));
@@ -3406,6 +3548,12 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE if dlg.scroll_drag.is_some() => {
+                // 系统抢占捕获时无需再次释放，取消模式则交由默认窗口过程释放。
+                dlg.clear_scroll_drag();
+                let _ = InvalidateRect(hwnd, None, false);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN if dlg.capture_hk => {
                 let vk = wparam.0 as u32;

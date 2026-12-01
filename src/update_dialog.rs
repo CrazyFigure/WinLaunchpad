@@ -902,6 +902,7 @@ fn render_dialog(
             fonts.sub,
             hover_idx,
             pressed_idx,
+            false,
             s,
         );
     }

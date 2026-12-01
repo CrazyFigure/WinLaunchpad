@@ -39,6 +39,11 @@ impl ChangelogView {
         (row_w - Self::px(scale, 56)).max(40)
     }
 
+    /// 日志行右侧预留的轨道，供绘制与设置页命中检测共用。
+    pub fn scrollbar_track(viewport: &RECT, scale: f32) -> RECT {
+        RECT { left: viewport.right - Self::px(scale, 4), ..*viewport }
+    }
+
     fn ensure_color_text<'a>(cache: &'a mut ColorTextCache) -> Option<&'a mut ColorTextRenderer> {
         if matches!(*cache, ColorTextCache::Uninit) {
             *cache = match ColorTextRenderer::new() {
@@ -234,6 +239,7 @@ impl ChangelogView {
         font_sub: HFONT,
         hover_idx: Option<usize>,
         pressed_idx: Option<usize>,
+        scrollbar_highlighted: bool,
         scale: f32,
     ) {
         let p = |dp: i32| Self::px(scale, dp);
@@ -369,17 +375,14 @@ impl ChangelogView {
         unsafe {
             let _ = RestoreDC(dc, save);
         }
-        let track = RECT {
-            left: rc.right - p(4),
-            ..rc
-        };
+        let track = Self::scrollbar_track(&rc, scale);
         draw_scrollbar(
             sf,
             &track,
             total as usize,
             visible as usize,
             offset as usize,
-            false,
+            scrollbar_highlighted,
             scale,
         );
     }

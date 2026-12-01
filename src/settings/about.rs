@@ -5,7 +5,7 @@ use std::sync::{mpsc, OnceLock};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{HDC, HFONT};
 
-use super::{inside, Dlg, Hit};
+use super::{inside, Dlg, Hit, ScrollArea};
 use crate::app::App;
 use crate::changelog::ChangelogView;
 use crate::ui::{draw_app_badge, draw_button, draw_text, draw_toggle, rgb, BtnStyle, Surface, TextAlign};
@@ -176,6 +176,18 @@ impl State {
         self.changelog
             .scroll_by(x, y, delta, notes(), &layout.viewport, dc, font_body, layout.scale)
     }
+
+    /// 更新日志按像素滚动，展开后的实际高度沿用日志视图的测量结果。
+    pub(super) fn scroll_metrics(&self, layout: &Layout, dc: Option<HDC>, font_body: HFONT) -> (usize, usize, usize) {
+        let (offset, total, visible) =
+            self.changelog.scroll_metrics(notes(), &layout.viewport, dc, font_body, layout.scale);
+        (offset as usize, total as usize, visible as usize)
+    }
+
+    /// 写入已按日志可滚动范围限位的像素偏移。
+    pub(super) fn set_scroll_offset(&mut self, offset: usize) {
+        self.changelog.scroll = offset as i32;
+    }
 }
 
 pub(super) struct Layout {
@@ -261,6 +273,11 @@ impl Layout {
 
     fn px(&self, value: i32) -> i32 {
         (value as f32 * self.scale).round() as i32
+    }
+
+    /// 复用日志视图绘制滑块时使用的轨道位置。
+    pub(super) fn scrollbar_track(&self) -> RECT {
+        ChangelogView::scrollbar_track(&self.viewport, self.scale)
     }
 
     /// 命中区与绘制共享位置，并限制在日志可视区内。
@@ -524,6 +541,7 @@ pub(super) fn paint(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC)
         dlg.font_sub,
         hover_idx,
         pressed_idx,
+        dlg.scrollbar_highlighted(ScrollArea::Changelog),
         s,
     );
 }

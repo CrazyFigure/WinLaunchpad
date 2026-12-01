@@ -1756,6 +1756,73 @@ pub fn draw_button(
     draw_text(dc, label, font, r, fg, TextAlign::Center, true, false);
 }
 
+/// 共享滚动条的绘制和拖动几何，偏移单位由调用方决定（行或像素）。
+pub struct Scrollbar {
+    track: RECT,
+    thumb_height: f64,
+    max_offset: usize,
+}
+
+impl Scrollbar {
+    /// 内容超出可视范围时，按同一比例计算滑块长度和最大偏移。
+    pub fn new(track: RECT, total: usize, visible: usize, scale: f32) -> Option<Self> {
+        if total <= visible || visible == 0 || track.bottom <= track.top || track.right <= track.left {
+            return None;
+        }
+        let height = f64::from(track.bottom - track.top);
+        let thumb_height = (visible as f64 / total as f64 * height)
+            .max(24.0 * f64::from(scale))
+            .min(height);
+        Some(Self { track, thumb_height, max_offset: total - visible })
+    }
+
+    fn travel(&self) -> f64 {
+        f64::from(self.track.bottom - self.track.top) - self.thumb_height
+    }
+
+    fn thumb_top(&self, offset: usize) -> f64 {
+        f64::from(self.track.top)
+            + offset.min(self.max_offset) as f64 / self.max_offset as f64 * self.travel()
+    }
+
+    fn thumb(&self, offset: usize) -> RECT {
+        let top = self.thumb_top(offset);
+        RECT {
+            top: top.round() as i32,
+            bottom: (top + self.thumb_height).round() as i32,
+            ..self.track
+        }
+    }
+
+    /// 按住滑块时保留抓取位置，点击空白轨道时让滑块中心移到指针处。
+    pub fn drag_anchor(&self, offset: usize, y: i32) -> f64 {
+        let thumb = self.thumb(offset);
+        if y >= thumb.top && y < thumb.bottom {
+            f64::from(y) - self.thumb_top(offset)
+        } else {
+            self.thumb_height * 0.5
+        }
+    }
+
+    /// 将指针位置换算为内容偏移，拖出轨道时停在列表两端。
+    pub fn dragged_offset(&self, y: i32, anchor: f64, current: usize) -> usize {
+        let travel = self.travel();
+        if travel <= 0.0 {
+            return current.min(self.max_offset);
+        }
+        let fraction = ((f64::from(y) - f64::from(self.track.top) - anchor) / travel).clamp(0.0, 1.0);
+        (fraction * self.max_offset as f64).round() as usize
+    }
+
+    /// 按统一几何绘制细长圆角滑块，悬停或抓取时加深颜色。
+    pub fn draw(&self, surface: &mut Surface, offset: usize, highlighted: bool) {
+        let r = self.thumb(offset);
+        let w = (r.right - r.left) as f32;
+        let c = if highlighted { rgb(0x94A3B8, 0.9) } else { rgb(0xCBD5E1, 0.8) };
+        surface.fill_rrect(&r, w * 0.5, c);
+    }
+}
+
 /// 现代细长圆角滚动条。
 pub fn draw_scrollbar(
     surface: &mut Surface,
@@ -1766,24 +1833,9 @@ pub fn draw_scrollbar(
     hover: bool,
     scale: f32,
 ) {
-    if total <= visible || visible == 0 {
-        return;
+    if let Some(scrollbar) = Scrollbar::new(*track, total, visible, scale) {
+        scrollbar.draw(surface, offset, hover);
     }
-    let th = (track.bottom - track.top) as f32;
-    let min_thumb = 24.0 * scale;
-    let thumb_h = ((visible as f32 / total as f32) * th).max(min_thumb).min(th);
-    let max_off = (total - visible) as f32;
-    let frac = (offset as f32 / max_off).clamp(0.0, 1.0);
-    let top = track.top as f32 + frac * (th - thumb_h);
-    let r = RECT {
-        left: track.left,
-        top: top.round() as i32,
-        right: track.right,
-        bottom: (top + thumb_h).round() as i32,
-    };
-    let w = (r.right - r.left) as f32;
-    let c = if hover { rgb(0x94A3B8, 0.9) } else { rgb(0xCBD5E1, 0.8) };
-    surface.fill_rrect(&r, w * 0.5, c);
 }
 
 #[derive(Clone, Copy)]
@@ -2458,6 +2510,27 @@ pub fn draw_gesture_glyph(surface: &mut Surface, cx: f32, cy: f32, size: f32, gl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_drag_preserves_grab_position_and_clamps_to_both_ends() {
+        let track = RECT { left: 200, top: 60, right: 206, bottom: 163 };
+        let bar = Scrollbar::new(track, 68, 9, 1.25).unwrap();
+        let offset = 13;
+
+        // 非整数缩放下，从滑块边缘抓住时不能因为绘制取整而跳动。
+        let y = bar.thumb(offset).top;
+        let anchor = bar.drag_anchor(offset, y);
+        assert_eq!(bar.dragged_offset(y, anchor, offset), offset);
+        assert!(bar.dragged_offset(y + 10, anchor, offset) > offset);
+        assert_eq!(bar.dragged_offset(track.top - 10, anchor, offset), 0);
+        assert_eq!(bar.dragged_offset(track.bottom + 10, anchor, offset), 59);
+
+        // 点击空白轨道时，指针按滑块中心换算，并在两端限位。
+        let click_y = track.bottom - 2;
+        let anchor = bar.drag_anchor(offset, click_y);
+        assert_eq!(bar.dragged_offset(click_y, anchor, offset), 59);
+        assert!(Scrollbar::new(track, 9, 9, 1.25).is_none());
+    }
 
     #[test]
     fn gesture_trail_produces_valid_premultiplied_alpha() {
