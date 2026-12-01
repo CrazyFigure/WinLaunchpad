@@ -11,21 +11,21 @@ use windows::Win32::Graphics::Gdi::{
 
 use crate::config::roundness_ratio;
 use crate::ui::{
-    bake_icon_sprite, draw_text, draw_tooltip, make_font, measure_text, rgb, DibTarget,
-    IconPixels, Rgba, Surface, TextAlign,
+    bake_icon_sprite, draw_soft_shadow_text, draw_text, draw_text_soft_shadow, draw_tooltip,
+    make_font, measure_text, rgb, DibTarget, IconPixels, Rgba, Surface, TextAlign,
 };
 use crate::wallpaper::WallpaperTexture;
 
 const ICON_BUDGET: usize = 24 * 1024 * 1024;
 const SPRITE_BUDGET: usize = 12 * 1024 * 1024;
 
-const C_SEARCH_BORDER: Rgba = (1.0, 1.0, 1.0, 0.24);
+const C_SEARCH_BORDER: Rgba = (1.0, 1.0, 1.0, 0.30);
 const C_TEXT: Rgba = (1.0, 1.0, 1.0, 0.96);
 const C_TEXT_DIM: Rgba = (1.0, 1.0, 1.0, 0.58);
-pub const C_TEXT_HINT: Rgba = (1.0, 1.0, 1.0, 0.48);
-const C_PILL_BG: Rgba = (1.0, 1.0, 1.0, 0.08);
-const C_PILL_HOVER: Rgba = (1.0, 1.0, 1.0, 0.18);
-const C_PILL_PRESS: Rgba = (1.0, 1.0, 1.0, 0.26);
+pub const C_TEXT_HINT: Rgba = (1.0, 1.0, 1.0, 0.62);
+const C_PILL_BG: Rgba = (1.0, 1.0, 1.0, 0.10);
+const C_PILL_HOVER: Rgba = (1.0, 1.0, 1.0, 0.20);
+const C_PILL_PRESS: Rgba = (1.0, 1.0, 1.0, 0.28);
 const C_ICON_HOVER: Rgba = (1.0, 1.0, 1.0, 0.13);
 const C_SEL_FILL: Rgba = (1.0, 1.0, 1.0, 0.15);
 const C_SEL_BORDER: Rgba = (1.0, 1.0, 1.0, 0.78);
@@ -714,6 +714,8 @@ pub struct Renderer {
     /// 半分辨率预放大背景缓存（仅在可见时分配，隐藏即释放，消除每帧 HALFTONE 耗时）
     bg_half: DibTarget,
     bg_sig: (u64, i32, i32, bool),
+    /// 柔光阴影字形测量与卷积临时缓冲（隐藏后立即释放）
+    text_shadow: DibTarget,
     fonts: Fonts,
     pub scale: f32,
     pub icons: IconCache,
@@ -727,12 +729,22 @@ impl Renderer {
             target: DibTarget::default(),
             bg_half: DibTarget::default(),
             bg_sig: (0, 0, 0, false),
+            text_shadow: DibTarget::default(),
             fonts: Fonts::new(1.0),
             scale: 1.0,
             icons: IconCache::new(),
             wallpaper: WallpaperTexture::default(),
-            search_bg_rgb: (0.14, 0.17, 0.24),
+            search_bg_rgb: (0.22, 0.28, 0.43),
         })
+    }
+
+    /// 返回当前启用背景的平均感知亮度，用于前景色与玻璃按钮自适应调优。
+    fn bg_luma(&self, use_wallpaper: bool) -> f32 {
+        if use_wallpaper && self.wallpaper.is_ready() {
+            self.wallpaper.mean_luma
+        } else {
+            0.23
+        }
     }
 
     pub fn ensure_target(&mut self, _hwnd: HWND, w: u32, h: u32, scale: f32) -> bool {
@@ -772,7 +784,8 @@ impl Renderer {
         let drew = use_wallpaper && self.wallpaper.blit_cover(bdc, hw, hh);
         if !drew {
             if let Some(mut sf) = self.bg_half.surface() {
-                sf.clear_vertical_gradient((0.14, 0.17, 0.28), (0.08, 0.10, 0.18), (0.04, 0.05, 0.10));
+                // 无壁纸时使用清透优雅的暮蓝柔光渐变背景
+                sf.clear_vertical_gradient((0.24, 0.30, 0.46), (0.17, 0.22, 0.36), (0.12, 0.16, 0.28));
             }
         }
         self.bg_sig = sig;
@@ -782,6 +795,7 @@ impl Renderer {
     pub fn release_target(&mut self) {
         self.target.release();
         self.bg_half.release();
+        self.text_shadow.release();
         self.bg_sig = (0, 0, 0, false);
         self.icons.trim_icons_to(6 * 1024 * 1024);
         self.icons.trim_sprites_to(3 * 1024 * 1024);
@@ -800,13 +814,20 @@ impl Renderer {
         let base = if use_wallpaper && self.wallpaper.is_ready() {
             self.wallpaper.sample_region_rgb(&layout.search, layout.w, layout.h)
         } else {
-            (0.11, 0.14, 0.22)
+            (0.22, 0.28, 0.43)
         };
-        let a = 0.14;
+        // 按搜索框区域局部亮度连续自适应：深底轻提亮出亮透玻璃感，浅底柔和烟熏确保白字高对比
+        let base_luma = 0.2126 * base.0 + 0.7152 * base.1 + 0.0722 * base.2;
+        let lift = 0.14 * ((0.44 - base_luma) / 0.30).clamp(0.0, 1.0);
+        let smoke = 0.28 * ((base_luma - 0.30) / 0.35).clamp(0.0, 1.0);
+        let mix = |c: f32, dark_tint: f32| {
+            let smoked = c * (1.0 - smoke) + dark_tint * smoke;
+            smoked * (1.0 - lift) + lift
+        };
         self.search_bg_rgb = (
-            base.0 * (1.0 - a) + a,
-            base.1 * (1.0 - a) + a,
-            base.2 * (1.0 - a) + a,
+            mix(base.0, 0.07),
+            mix(base.1, 0.09),
+            mix(base.2, 0.15),
         );
         crate::ui::to_colorref((
             self.search_bg_rgb.0,
@@ -923,6 +944,7 @@ impl Renderer {
     }
 
     /// 绘制任意一组图标单元格（复用在主网格与展开文件夹网格中）。
+    /// 拆分为「图标像素 → 柔光文字阴影 → ClearType 正文」三遍遍历，避免 GDI 与 DIB 像素写入交错。
     #[allow(clippy::too_many_arguments)]
     fn paint_cells(
         &mut self,
@@ -941,7 +963,10 @@ impl Renderer {
         round_ratio: f32,
     ) {
         let s = self.scale;
+        let pad = (8.0 * s).round() as i32;
+        let mut missing_chars: Vec<(String, f32, f32, f32)> = Vec::new();
 
+        // 第一遍：仅写入选框、悬停底晕、占位框与图标像素
         for (i, cell) in cells.iter().enumerate() {
             let Some(item) = items.get(i) else { break };
             let c = RECT {
@@ -962,7 +987,7 @@ impl Renderer {
             let is_prs = pressed_cell == Some(i) && !is_hidden;
 
             let icon_cx = (c.left + c.right) as f32 * 0.5;
-            let (icon_cy, label_top, label_bottom) = cell_content_bounds(&c, icon_base, s);
+            let (icon_cy, _, _) = cell_content_bounds(&c, icon_base, s);
 
             if is_hidden {
                 let half = icon_base as f32 * 0.45;
@@ -1040,12 +1065,70 @@ impl Renderer {
                     {
                         surface.draw_icon_1to1(&sprite, icon_cx, icon_cy, draw_sz_i);
                     } else {
-                        self.paint_fallback_icon(surface, dc, &item.name, icon_cx, icon_cy, draw_sz_i as f32);
+                        self.paint_fallback_icon_bg(surface, icon_cx, icon_cy, draw_sz_i as f32);
+                        missing_chars.push((item.name.clone(), icon_cx, icon_cy, draw_sz_i as f32));
                     }
                 }
             }
+        }
 
-            let pad = (8.0 * s).round() as i32;
+        // 第二遍：统一将文字柔光阴影写入表面缓冲
+        for (i, cell) in cells.iter().enumerate() {
+            let Some(item) = items.get(i) else { break };
+            let c = RECT {
+                left: cell.left + dx,
+                top: cell.top,
+                right: cell.right + dx,
+                bottom: cell.bottom,
+            };
+            if c.right <= 0 || c.left >= bounds_w {
+                continue;
+            }
+            let is_hidden = hidden_app_id == Some(item.id.as_str())
+                && matches!(item.kind, ViewItemKind::App);
+            if is_hidden {
+                continue;
+            }
+            let (_, label_top, label_bottom) = cell_content_bounds(&c, icon_base, s);
+            let label = RECT {
+                left: c.left + pad,
+                top: label_top,
+                right: c.right - pad,
+                bottom: label_bottom,
+            };
+            draw_text_soft_shadow(
+                surface,
+                &mut self.text_shadow,
+                &item.name,
+                self.fonts.name,
+                &label,
+                TextAlign::Center,
+                true,
+                s,
+            );
+        }
+
+        // 第三遍：批处理绘制全部 ClearType 主体文字与缺省图标首字
+        for (name, icon_cx, icon_cy, draw_sz) in &missing_chars {
+            self.paint_fallback_icon_char(dc, name, *icon_cx, *icon_cy, *draw_sz);
+        }
+        for (i, cell) in cells.iter().enumerate() {
+            let Some(item) = items.get(i) else { break };
+            let c = RECT {
+                left: cell.left + dx,
+                top: cell.top,
+                right: cell.right + dx,
+                bottom: cell.bottom,
+            };
+            if c.right <= 0 || c.left >= bounds_w {
+                continue;
+            }
+            let is_hidden = hidden_app_id == Some(item.id.as_str())
+                && matches!(item.kind, ViewItemKind::App);
+            if is_hidden {
+                continue;
+            }
+            let (_, label_top, label_bottom) = cell_content_bounds(&c, icon_base, s);
             let label = RECT {
                 left: c.left + pad,
                 top: label_top,
@@ -1060,16 +1143,14 @@ impl Renderer {
                 if item.valid { C_TEXT } else { C_TEXT_DIM },
                 TextAlign::Center,
                 true,
-                true,
+                false,
             );
         }
     }
 
-    fn paint_fallback_icon(
+    fn paint_fallback_icon_bg(
         &self,
         surface: &mut Surface,
-        dc: windows::Win32::Graphics::Gdi::HDC,
-        name: &str,
         icon_cx: f32,
         icon_cy: f32,
         draw_sz: f32,
@@ -1084,10 +1165,40 @@ impl Renderer {
         };
         surface.fill_rrect(&r, 14.0 * s, (1.0, 1.0, 1.0, 0.14));
         surface.stroke_rrect(&r, 14.0 * s, 1.0, (1.0, 1.0, 1.0, 0.22));
+    }
+
+    fn paint_fallback_icon_char(
+        &self,
+        dc: windows::Win32::Graphics::Gdi::HDC,
+        name: &str,
+        icon_cx: f32,
+        icon_cy: f32,
+        draw_sz: f32,
+    ) {
+        let half = draw_sz * 0.5;
+        let r = RECT {
+            left: (icon_cx - half) as i32,
+            top: (icon_cy - half) as i32,
+            right: (icon_cx + half) as i32,
+            bottom: (icon_cy + half) as i32,
+        };
         let ch: String = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
         if !ch.is_empty() {
             draw_text(dc, &ch, self.fonts.generic, &r, C_TEXT_DIM, TextAlign::Center, false, false);
         }
+    }
+
+    fn paint_fallback_icon(
+        &self,
+        surface: &mut Surface,
+        dc: windows::Win32::Graphics::Gdi::HDC,
+        name: &str,
+        icon_cx: f32,
+        icon_cy: f32,
+        draw_sz: f32,
+    ) {
+        self.paint_fallback_icon_bg(surface, icon_cx, icon_cy, draw_sz);
+        self.paint_fallback_icon_char(dc, name, icon_cx, icon_cy, draw_sz);
     }
 
     pub fn paint(&mut self, hwnd: HWND, f: &Frame<'_>, layout: &Layout) -> bool {
@@ -1188,6 +1299,7 @@ impl Renderer {
             return false;
         };
         let s = self.scale;
+        let light_bg = self.bg_luma(f.use_wallpaper) > 0.40;
         let top_bar_bottom = layout
             .search
             .bottom
@@ -1217,7 +1329,7 @@ impl Renderer {
                 );
             }
 
-            // 2. 右上角圆角玻璃图标按钮（📁+ 新建文件夹、+ 添加、⚙ 设置）
+            // 2. 右上角圆角玻璃图标按钮（📁+ 新建文件夹、+ 添加、⚙ 设置），随壁纸明暗自适应玻璃质感
             for (r, hit) in [
                 (&layout.new_folder_btn, Hit::NewFolder),
                 (&layout.add_btn, Hit::Add),
@@ -1225,23 +1337,44 @@ impl Renderer {
             ] {
                 let is_hov = f.hover_btn == Some(hit);
                 let is_prs = f.pressed_btn == Some(hit);
-                let bg = if is_prs {
+                let bg = if light_bg {
+                    if is_prs {
+                        (0.06, 0.08, 0.14, 0.34)
+                    } else if is_hov {
+                        (0.06, 0.08, 0.14, 0.26)
+                    } else {
+                        (0.06, 0.08, 0.14, 0.16)
+                    }
+                } else if is_prs {
                     C_PILL_PRESS
                 } else if is_hov {
                     C_PILL_HOVER
                 } else {
                     C_PILL_BG
                 };
+                let border_a = if light_bg {
+                    if is_hov { 0.42 } else { 0.26 }
+                } else if is_hov {
+                    0.36
+                } else {
+                    0.18
+                };
                 surface.fill_rrect(r, 10.0 * s, bg);
                 surface.stroke_rrect(
                     r,
                     10.0 * s,
                     (1.0 * s).max(1.0),
-                    (1.0, 1.0, 1.0, if is_hov { 0.30 } else { 0.14 }),
+                    (1.0, 1.0, 1.0, border_a),
                 );
                 let bx = (r.left + r.right) as f32 * 0.5;
                 let by = (r.top + r.bottom) as f32 * 0.5;
-                let c = if is_hov || is_prs { C_TEXT } else { C_TEXT_DIM };
+                let c = if is_hov || is_prs {
+                    C_TEXT
+                } else if light_bg {
+                    (1.0, 1.0, 1.0, 0.86)
+                } else {
+                    (1.0, 1.0, 1.0, 0.76)
+                };
                 if hit == Hit::NewFolder {
                     let sw = (1.5 * s).max(1.1);
                     let fr = RECT {
@@ -1326,7 +1459,18 @@ impl Renderer {
                     bottom: last.bottom,
                 }
             };
-            draw_text(dc, f.empty_text, self.fonts.empty, &area, C_TEXT_DIM, TextAlign::Center, false, true);
+            draw_soft_shadow_text(
+                &mut surface,
+                dc,
+                &mut self.text_shadow,
+                f.empty_text,
+                self.fonts.empty,
+                &area,
+                C_TEXT_DIM,
+                TextAlign::Center,
+                false,
+                s,
+            );
         }
 
         // 5. 底部居中分页圆点
@@ -1336,10 +1480,16 @@ impl Renderer {
                 let is_cur = i == f.page;
                 let is_hov = f.hover_btn == Some(Hit::Dot(i));
                 let r = if is_cur || is_hov { 4.3 * s } else { 3.3 * s };
+                if light_bg {
+                    // 浅色通透背景下为分页点加极轻柔暗底晕，确保圆点清晰优雅
+                    surface.fill_circle(x, layout.dots_y, r + 1.0 * s, (0.04, 0.06, 0.12, 0.20));
+                }
                 let col = if is_cur {
                     C_DOT_ON
                 } else if is_hov {
                     C_DOT_HOVER
+                } else if light_bg {
+                    (1.0, 1.0, 1.0, 0.48)
                 } else {
                     C_DOT_OFF
                 };
@@ -1355,7 +1505,18 @@ impl Renderer {
                 right: layout.w / 2 - (80.0 * s) as i32,
                 bottom: layout.h - (16.0 * s) as i32,
             };
-            draw_text(dc, f.status, self.fonts.status, &r, C_TEXT_DIM, TextAlign::Left, true, true);
+            draw_soft_shadow_text(
+                &mut surface,
+                dc,
+                &mut self.text_shadow,
+                f.status,
+                self.fonts.status,
+                &r,
+                C_TEXT_DIM,
+                TextAlign::Left,
+                true,
+                s,
+            );
         }
 
         // 7. 展开文件夹浮层（居中玻璃卡片）
@@ -1366,7 +1527,7 @@ impl Renderer {
                 right: layout.w,
                 bottom: layout.h,
             };
-            surface.fill_rect(&full, (0.0, 0.0, 0.0, 0.46));
+            surface.fill_rect(&full, (0.03, 0.05, 0.10, 0.34));
             let card = &of.layout.card;
             let shadow = RECT {
                 left: card.left,
@@ -1375,11 +1536,11 @@ impl Renderer {
                 bottom: card.bottom + (10.0 * s).round() as i32,
             };
             surface.fill_rrect(&shadow, 22.0 * s, (0.0, 0.0, 0.0, 0.36));
-            surface.fill_rrect(card, 22.0 * s, rgb(0x181D27, 0.92));
+            surface.fill_rrect(card, 22.0 * s, rgb(0x1E2534, 0.86));
             let border_c = if of.outside_drag {
                 rgb(0x60A5FA, 0.85)
             } else {
-                (1.0, 1.0, 1.0, 0.24)
+                (1.0, 1.0, 1.0, 0.28)
             };
             surface.stroke_rrect(card, 22.0 * s, (1.2 * s).max(1.0), border_c);
 
@@ -1403,15 +1564,17 @@ impl Renderer {
                     if title_prs { C_PILL_PRESS } else { C_PILL_HOVER },
                 );
             }
-            draw_text(
+            draw_soft_shadow_text(
+                &mut surface,
                 dc,
+                &mut self.text_shadow,
                 of.title,
                 self.fonts.folder_title,
                 &of.layout.title_rc,
                 C_TEXT,
                 TextAlign::Center,
                 true,
-                true,
+                s,
             );
 
             // 文件夹右上角关闭按钮
@@ -1447,15 +1610,17 @@ impl Renderer {
                     right: card.right - (24.0 * s) as i32,
                     bottom: card.bottom - (20.0 * s) as i32,
                 };
-                draw_text(
+                draw_soft_shadow_text(
+                    &mut surface,
                     dc,
+                    &mut self.text_shadow,
                     "暂无应用",
                     self.fonts.empty,
                     &empty_rc,
                     C_TEXT_DIM,
                     TextAlign::Center,
                     false,
-                    true,
+                    s,
                 );
             } else {
                 self.paint_cells(
@@ -1557,8 +1722,8 @@ impl Renderer {
         menu: &ContextMenu,
     ) {
         let s = self.scale;
-        surface.fill_rrect(&menu.rect, 10.0 * s, rgb(0x1E232E, 0.94));
-        surface.stroke_rrect(&menu.rect, 10.0 * s, (1.0 * s).max(1.0), (1.0, 1.0, 1.0, 0.16));
+        surface.fill_rrect(&menu.rect, 10.0 * s, rgb(0x222938, 0.90));
+        surface.stroke_rrect(&menu.rect, 10.0 * s, (1.0 * s).max(1.0), (1.0, 1.0, 1.0, 0.22));
         for (i, item) in menu.items.iter().enumerate() {
             let ir = &menu.item_rects[i];
             if menu.hover == Some(i) {
@@ -1589,6 +1754,7 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         self.target.release();
         self.bg_half.release();
+        self.text_shadow.release();
         self.fonts.destroy();
     }
 }
@@ -1719,5 +1885,54 @@ mod tests {
         cache.trim_icons_to(300 * 1024);
         let kept = (0..8).filter(|i| cache.contains(&format!("k{i}"))).count();
         assert_eq!(kept, 2);
+    }
+
+    #[test]
+    fn compute_search_colorref_adapts_to_dark_and_light_wallpapers() {
+        let layout = compute_layout(1280, 800, 1.0, 56, 0, 0);
+        let dir = tempfile::tempdir().unwrap();
+
+        let make_tex_file = |name: &str, r: u8, g: u8, b: u8| {
+            let path = dir.path().join(name);
+            let mut px = Vec::with_capacity(8 * 8 * 4);
+            for _ in 0..64 {
+                px.extend_from_slice(&[b, g, r, 255]);
+            }
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"WLP2");
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&px);
+            std::fs::write(&path, &buf).unwrap();
+            path
+        };
+
+        let mut renderer = super::Renderer::new().unwrap();
+        // 1. 深色背景：搜索框应轻微提亮，呈现透明感玻璃胶囊
+        let dark_path = make_tex_file("dark.bin", 26, 30, 52);
+        assert!(renderer.wallpaper.load_from_file(&dark_path));
+        renderer.compute_search_colorref(&layout, true);
+        let dark_luma = 0.2126 * renderer.search_bg_rgb.0
+            + 0.7152 * renderer.search_bg_rgb.1
+            + 0.0722 * renderer.search_bg_rgb.2;
+        assert!(
+            dark_luma > renderer.wallpaper.mean_luma + 0.05,
+            "dark search bg should lift above dark wallpaper: bg={dark_luma}, wp={}",
+            renderer.wallpaper.mean_luma
+        );
+
+        // 2. 极亮浅色背景：搜索框应适度烟熏柔暗，保障白色文字对比度
+        let light_path = make_tex_file("light.bin", 230, 236, 242);
+        assert!(renderer.wallpaper.load_from_file(&light_path));
+        renderer.compute_search_colorref(&layout, true);
+        let light_luma = 0.2126 * renderer.search_bg_rgb.0
+            + 0.7152 * renderer.search_bg_rgb.1
+            + 0.0722 * renderer.search_bg_rgb.2;
+        assert!(
+            light_luma < renderer.wallpaper.mean_luma - 0.10 && light_luma < 0.72,
+            "light search bg should gently smoke below bright wallpaper: bg={light_luma}, wp={}",
+            renderer.wallpaper.mean_luma
+        );
     }
 }

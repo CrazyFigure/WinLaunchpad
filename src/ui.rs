@@ -1225,6 +1225,104 @@ pub fn draw_text(
     }
 }
 
+/// 仅将柔化扩散后的文字阴影写入表面（不含主文字本身），便于网格先统一画阴影再批处理绘制 ClearType 正文。
+pub fn draw_text_soft_shadow(
+    surface: &mut Surface,
+    scratch: &mut DibTarget,
+    s: &str,
+    font: HFONT,
+    r: &RECT,
+    align: TextAlign,
+    ellipsis: bool,
+    scale: f32,
+) {
+    if s.is_empty() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let tw = (r.right - r.left).max(1);
+    let th = (r.bottom - r.top).max(1);
+    // 四周各留 1px 余量，避免柔化扩散边缘被矩形边界裁断
+    let pad = 1i32;
+    let sw = tw + pad * 2;
+    let sh = th + pad * 2;
+    if !scratch.ensure_at_least(sw, sh) {
+        return;
+    }
+    if let Some(mut ssf) = scratch.surface() {
+        ssf.clear_rect_black(sw, sh);
+    }
+    let Some(sdc) = scratch.mem_dc else { return };
+    let local_rc = RECT {
+        left: pad,
+        top: pad,
+        right: pad + tw,
+        bottom: pad + th,
+    };
+    draw_text(sdc, s, font, &local_rc, rgb(0xFFFFFF, 1.0), align, ellipsis, false);
+    unsafe {
+        let _ = GdiFlush();
+    }
+    if scratch.ptr.is_null() {
+        return;
+    }
+    let src_stride = scratch.w as usize;
+    let src_slice = unsafe {
+        std::slice::from_raw_parts(scratch.ptr as *const u32, src_stride * scratch.h as usize)
+    };
+    let uw = sw as usize;
+    let uh = sh as usize;
+    let mut hblur = vec![0u16; uw * uh];
+
+    // 可分离 3-tap ([1,2,1]/4) 水平 + 垂直柔化，将硬边字形遮罩转为自然柔光阴影
+    for y in 0..uh {
+        let srow = y * src_stride;
+        let hrow = y * uw;
+        for x in 0..uw {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(uw - 1);
+            let c0 = (src_slice[srow + xm] >> 8) & 0xFF;
+            let c1 = (src_slice[srow + x] >> 8) & 0xFF;
+            let c2 = (src_slice[srow + xp] >> 8) & 0xFF;
+            hblur[hrow + x] = ((c0 + c1 * 2 + c2 + 2) >> 2) as u16;
+        }
+    }
+
+    let dy = (1.0 * scale).round().max(1.0) as i32;
+    for y in 0..uh {
+        let ym = y.saturating_sub(1) * uw;
+        let y0 = y * uw;
+        let yp = (y + 1).min(uh - 1) * uw;
+        for x in 0..uw {
+            let v = (hblur[ym + x] + hblur[y0 + x] * 2 + hblur[yp + x] + 2) >> 2;
+            if v > 6 {
+                let a = (v as f32 / 255.0) * 0.48;
+                surface.blend(
+                    r.left - pad + x as i32,
+                    r.top - pad + y as i32 + dy,
+                    (0.02, 0.04, 0.08, a),
+                );
+            }
+        }
+    }
+}
+
+/// 绘制带柔光扩散阴影的单行文字，兼顾浅色通透壁纸与深色壁纸下的锐利可读性。
+pub fn draw_soft_shadow_text(
+    surface: &mut Surface,
+    dc: HDC,
+    scratch: &mut DibTarget,
+    s: &str,
+    font: HFONT,
+    r: &RECT,
+    c: Rgba,
+    align: TextAlign,
+    ellipsis: bool,
+    scale: f32,
+) {
+    draw_text_soft_shadow(surface, scratch, s, font, r, align, ellipsis, scale);
+    draw_text(dc, s, font, r, c, align, ellipsis, false);
+}
+
 /// 在 GDI DC 上测量单行文字像素宽度与高度。
 pub fn measure_text(dc: HDC, s: &str, font: HFONT) -> (i32, i32) {
     if s.is_empty() {
@@ -2595,5 +2693,58 @@ mod tests {
             let _ = DeleteObject(HGDIOBJ(font.0));
         }
         text_scratch.release();
+    }
+
+    #[test]
+    fn soft_shadow_text_renders_crisp_text_with_soft_backdrop() {
+        let mut canvas = DibTarget::default();
+        assert!(canvas.ensure(200, 60));
+        let mut scratch = DibTarget::default();
+        let font = make_font(16, 400);
+        let rc = RECT { left: 12, top: 12, right: 188, bottom: 48 };
+        let bg = rgb(0xDCE4EE, 1.0);
+        {
+            let dc = canvas.mem_dc.unwrap();
+            let mut sf = canvas.surface().unwrap();
+            sf.clear(bg);
+            draw_soft_shadow_text(
+                &mut sf,
+                dc,
+                &mut scratch,
+                "启动台测试",
+                font,
+                &rc,
+                (1.0, 1.0, 1.0, 0.96),
+                TextAlign::Center,
+                true,
+                1.0,
+            );
+            unsafe {
+                let _ = GdiFlush();
+            }
+        }
+        let slice = unsafe { std::slice::from_raw_parts(canvas.ptr as *const u32, 200 * 60) };
+        let mut bright_px = 0usize;
+        let mut soft_shadow_px = 0usize;
+        for &px in slice {
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            if r >= 242 && g >= 244 && b >= 246 {
+                bright_px += 1;
+            } else if r < 200 && g < 210 && b < 222 {
+                // 阴影应柔和托底，不能变成纯黑硬块
+                assert!(r >= 90, "shadow too dark/harsh: {px:#010X}");
+                soft_shadow_px += 1;
+            }
+        }
+        assert!(bright_px > 40, "expected crisp bright text pixels, got {bright_px}");
+        assert!(soft_shadow_px > 20, "expected soft shadow halo pixels, got {soft_shadow_px}");
+
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        scratch.release();
+        canvas.release();
     }
 }

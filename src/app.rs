@@ -4057,7 +4057,7 @@ unsafe extern "system" fn edit_proc(
                                 icon_col,
                             );
                         }
-                        let text_col = (bg.0 * 0.52 + 0.48, bg.1 * 0.52 + 0.48, bg.2 * 0.52 + 0.48, 1.0);
+                        let text_col = (bg.0 * 0.38 + 0.62, bg.1 * 0.38 + 0.62, bg.2 * 0.38 + 0.62, 1.0);
                         let tr = RECT {
                             left: (start_x + icon_w + gap).round() as i32,
                             top: 0,
