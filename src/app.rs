@@ -285,7 +285,16 @@ pub fn build_grid_view(scan_entries: &[AppEntry], settings: &Settings) -> (Vec<G
     (view, all_apps)
 }
 
-/// 全局手势实时轨迹与动作提示透明分层浮窗（类似 Quicker：亮青顺滑轨迹 + 光标旁悬空文字，零点击拦截）。
+/// 返回实时手势轨迹颜色：匹配有效手势时为亮青蓝色，未匹配时为中性灰色以提示松手不会生效。
+fn gesture_trail_color(matched: bool) -> crate::ui::Rgba {
+    if matched {
+        rgb(0x00AEFF, 0.96)
+    } else {
+        rgb(0x8E939B, 0.88)
+    }
+}
+
+/// 全局手势实时轨迹与动作提示透明分层浮窗（类似 Quicker：已匹配呈亮青轨迹+文字提示，未匹配呈灰色轨迹，零点击拦截）。
 struct GestureOverlay {
     hwnd: HWND,
     target: DibTarget,
@@ -467,13 +476,13 @@ impl GestureOverlay {
                 .map(|p| ((p.x - win_l) as f32, (p.y - win_t) as f32))
                 .collect();
             let stroke_w = (4.2 * scale).max(2.6);
-            // 亮青蓝色实时轨迹与浮动标签（复刻 Quicker 视觉）
-            let cyan = rgb(0x00AEFF, 0.96);
+            // 实时轨迹颜色：匹配有效手势呈亮青蓝色，未匹配呈中性灰色（复刻 Quicker 视觉）
+            let trail_col = gesture_trail_color(snap.gesture.is_some());
             draw_gesture_trail(
                 &mut sf,
                 &local_pts,
                 stroke_w,
-                cyan,
+                trail_col,
                 need_w,
                 need_h,
                 &mut self.cov_buf,
@@ -4170,5 +4179,46 @@ mod tests {
         }
         assert!(matches!(&view[4], GridEntry::Folder { id, apps, .. } if id == &f_alpha && apps.is_empty()));
         assert!(matches!(&view[5], GridEntry::Folder { id, apps, .. } if id == &f_ent && apps.is_empty()));
+    }
+
+    #[test]
+    fn gesture_trail_color_switches_between_cyan_and_gray() {
+        let matched = gesture_trail_color(true);
+        let unmatched = gesture_trail_color(false);
+
+        assert_eq!(matched, rgb(0x00AEFF, 0.96));
+        assert_eq!(unmatched, rgb(0x8E939B, 0.88));
+        // 未匹配色应为中性灰（RGB 通道彼此接近且明显不同于亮青蓝色）
+        assert!((unmatched.0 - unmatched.1).abs() < 0.08);
+        assert!((unmatched.1 - unmatched.2).abs() < 0.08);
+        assert!(unmatched.0 > 0.4 && unmatched.0 < 0.7);
+        assert!(matched.2 - matched.0 > 0.8);
+
+        // 验证未匹配灰色轨迹写入透明 Surface 后满足预乘 alpha 不变式且确实渲染出中性灰像素
+        let (w, h) = (120, 120);
+        let mut buf = vec![0u32; w * h];
+        let mut sf = crate::ui::Surface {
+            w,
+            h,
+            ptr: buf.as_mut_ptr(),
+            clip: None,
+        };
+        let mut cov = Vec::new();
+        let pts = [(20.0, 20.0), (40.0, 70.0), (80.0, 95.0)];
+        draw_gesture_trail(&mut sf, &pts, 5.0, unmatched, w as i32, h as i32, &mut cov);
+
+        let mut gray_pixels = 0usize;
+        for &px in &buf {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated: {px:#010X}");
+            if a > 128 {
+                assert!(r.abs_diff(g) <= 20 && g.abs_diff(b) <= 20);
+                gray_pixels += 1;
+            }
+        }
+        assert!(gray_pixels > 40);
     }
 }

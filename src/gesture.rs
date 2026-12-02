@@ -164,7 +164,9 @@ enum ReleaseOutcome {
     Passthrough,
     /// 成功识别为指定手势（携带是否曾激活过轨迹浮窗）。
     Recognized { gesture: Gesture, hide_hud: bool },
-    /// 未识别出手势，需异步回放一次普通右键（携带是否曾激活过轨迹浮窗）。
+    /// 已开始手势滑动但未匹配任何预设手势：仅隐藏轨迹浮窗并吞掉本次松手，不回放右键单击。
+    Cancelled { hide_hud: bool },
+    /// 未越过手势死区的普通右键点击，需异步回放一次普通右键（携带是否曾激活过轨迹浮窗）。
     ReplayClick { hide_hud: bool },
 }
 
@@ -266,11 +268,19 @@ impl State {
             if sdx * sdx + sdy * sdy >= deadzone * deadzone {
                 self.moved = true;
                 trail_updated = true;
+                if self.trail.last().copied() != Some(pt) {
+                    if self.trail.len() >= 512 {
+                        compact_points(&mut self.trail);
+                    }
+                    self.trail.push(pt);
+                    self.last_trail = pt;
+                }
             }
         }
         if self.moved && trail_updated {
             self.hud_shown = true;
-            let cur = recognize_pts_with(&self.pts, threshold, self.dpi_scale);
+            // 纳入当前光标位置进行实时识别，保证轨迹颜色反馈与立即松手结果一致
+            let cur = recognize_pts_with_tip(&self.pts, Some(pt), threshold, self.dpi_scale);
             Some(TrailSnapshot {
                 active: true,
                 pts: self.trail.clone(),
@@ -282,7 +292,7 @@ impl State {
         }
     }
 
-    /// 结束一次右键采样并裁决执行手势或回放普通右键。
+    /// 结束一次右键采样并裁决执行手势、取消未匹配手势或回放普通右键。
     fn on_rbutton_up(&mut self, pt: POINT, threshold: u8, now_tick: u64) -> ReleaseOutcome {
         if !self.tracking {
             return ReleaseOutcome::Passthrough;
@@ -301,9 +311,14 @@ impl State {
             }
         }
 
-        let rec = if self.moved {
-            self.pts.push(pt);
-            self.trail.push(pt);
+        let was_gesture_drag = self.moved;
+        let rec = if was_gesture_drag {
+            if self.pts.last().copied() != Some(pt) {
+                self.pts.push(pt);
+            }
+            if self.trail.last().copied() != Some(pt) {
+                self.trail.push(pt);
+            }
             recognize_pts_with(&self.pts, threshold, self.dpi_scale)
         } else {
             None
@@ -312,9 +327,11 @@ impl State {
         self.pts.clear();
         self.trail.clear();
 
-        match rec {
-            Some(gesture) => ReleaseOutcome::Recognized { gesture, hide_hud },
-            None => {
+        // 已开始手势滑动但未匹配任何手势时直接取消，仅普通右键点击才回放右键
+        match (was_gesture_drag, rec) {
+            (true, Some(gesture)) => ReleaseOutcome::Recognized { gesture, hide_hud },
+            (true, None) => ReleaseOutcome::Cancelled { hide_hud },
+            (false, _) => {
                 self.last_replay_tick = now_tick.max(1);
                 self.last_replay_pt = pt;
                 ReleaseOutcome::ReplayClick { hide_hud }
@@ -698,9 +715,27 @@ fn scale_completeness(total_len: f32, y_span: f32, is_chevron: bool, dpi_scale: 
 }
 
 /// 基于 Protractor 空间余弦 + 受限切线 DTW + DPI 尺度门控计算最佳手势及其百分比置信度（0..=100）。
+#[allow(dead_code)]
 pub fn score_pts(pts: &[POINT], dpi_scale: f32) -> Option<(Gesture, f32)> {
-    let (resampled, total_len, _x_span, y_span) =
-        resample_with(pts.len(), |i| (pts[i].x as f32, pts[i].y as f32))?;
+    score_pts_with_tip(pts, None, dpi_scale)
+}
+
+/// 基于内部采样点与可选当前光标预览点计算最佳手势及其置信度，保证实时预测与松手裁决一致。
+fn score_pts_with_tip(
+    pts: &[POINT],
+    tip: Option<POINT>,
+    dpi_scale: f32,
+) -> Option<(Gesture, f32)> {
+    let extra = tip.filter(|&p| pts.last().copied() != Some(p));
+    let total_pts = pts.len() + usize::from(extra.is_some());
+    let (resampled, total_len, _x_span, y_span) = resample_with(total_pts, |i| {
+        let p = if i < pts.len() {
+            pts[i]
+        } else {
+            extra.expect("virtual tip point exists")
+        };
+        (p.x as f32, p.y as f32)
+    })?;
     let norm = normalize_rms(&resampled);
     let tangs = compute_tangents(&resampled);
 
@@ -745,10 +780,21 @@ pub fn score_pts(pts: &[POINT], dpi_scale: f32) -> Option<(Gesture, f32)> {
     Gesture::from_id(best_idx + 1).map(|g| (g, best_score))
 }
 
+/// 按指定阈值与 DPI 缩放评估轨迹（可选纳入当前光标预览点，保证实时预览与松手判定一致）。
+fn recognize_pts_with_tip(
+    pts: &[POINT],
+    tip: Option<POINT>,
+    min_pct: u8,
+    dpi_scale: f32,
+) -> Option<Gesture> {
+    let threshold = crate::config::clamp_gesture_threshold(min_pct) as f32;
+    score_pts_with_tip(pts, tip, dpi_scale)
+        .and_then(|(g, score)| if score >= threshold { Some(g) } else { None })
+}
+
 /// 按指定匹配度阈值（百分比）与显示器 DPI 缩放比例识别五种预设手势。
 pub fn recognize_pts_with(pts: &[POINT], min_pct: u8, dpi_scale: f32) -> Option<Gesture> {
-    let threshold = crate::config::clamp_gesture_threshold(min_pct) as f32;
-    score_pts(pts, dpi_scale).and_then(|(g, score)| if score >= threshold { Some(g) } else { None })
+    recognize_pts_with_tip(pts, None, min_pct, dpi_scale)
 }
 
 fn is_extended_vk(vk: u16) -> bool {
@@ -937,6 +983,13 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         clear_hud_snapshot(main);
                     }
                     let _ = PostMessageW(main, WM_APP_GESTURE, WPARAM(gesture.id()), LPARAM(0));
+                    LRESULT(1)
+                }
+                ReleaseOutcome::Cancelled { hide_hud } => {
+                    if hide_hud {
+                        clear_hud_snapshot(main);
+                    }
+                    // 已滑动但未匹配手势：直接吞掉右键松开且不回放右键单击
                     LRESULT(1)
                 }
                 ReleaseOutcome::ReplayClick { hide_hud } => {
@@ -1130,6 +1183,91 @@ mod tests {
         assert_eq!(
             st.on_rbutton_down(pt(340, 300), LLMHF_INJECTED, 1140, || 1.0),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn unmatched_drag_cancels_without_replaying_right_click() {
+        let mut st = State::default();
+
+        // 1. 向下滑动未匹配任何手势：实时无匹配，松手取消且不更新回放时间戳
+        assert_eq!(st.on_rbutton_down(pt(500, 500), 0, 1000, || 1.0), Some(false));
+        let snap = st.on_mouse_move(pt(500, 620), 70).unwrap();
+        assert!(snap.active);
+        assert_eq!(snap.gesture, None);
+        assert_eq!(
+            st.on_rbutton_up(pt(500, 620), 70, 1050),
+            ReleaseOutcome::Cancelled { hide_hud: true }
+        );
+        assert_eq!(st.last_replay_tick, 0);
+
+        // 2. 先向左匹配，再向后绕成无效轨迹：实时变为 None，松手取消且不回放右键
+        assert_eq!(st.on_rbutton_down(pt(500, 500), 0, 2000, || 1.0), Some(false));
+        let snap1 = st.on_mouse_move(pt(410, 500), 70).unwrap();
+        assert_eq!(snap1.gesture, Some(Gesture::Left));
+        assert!(st.on_mouse_move(pt(410, 620), 70).is_some());
+        let snap2 = st.on_mouse_move(pt(540, 620), 70).unwrap();
+        assert_eq!(snap2.gesture, None);
+        assert_eq!(
+            st.on_rbutton_up(pt(540, 620), 70, 2080),
+            ReleaseOutcome::Cancelled { hide_hud: true }
+        );
+        assert_eq!(st.last_replay_tick, 0);
+
+        // 3. 越过 16px 死区但不足 28dp 最小识别长度：进入灰色手势状态，松手同样取消不回放右键
+        assert_eq!(st.on_rbutton_down(pt(500, 500), 0, 3000, || 1.0), Some(false));
+        let snap3 = st.on_mouse_move(pt(478, 500), 70).unwrap();
+        assert!(snap3.active);
+        assert_eq!(snap3.gesture, None);
+        assert_eq!(
+            st.on_rbutton_up(pt(478, 500), 70, 3040),
+            ReleaseOutcome::Cancelled { hide_hud: true }
+        );
+        assert_eq!(st.last_replay_tick, 0);
+
+        // 4. 远控合并移动事件后在无效轨迹处松手：取消且 hide_hud 为 false
+        assert_eq!(
+            st.on_rbutton_down(pt(500, 500), LLMHF_INJECTED, 4000, || 1.0),
+            Some(false)
+        );
+        assert_eq!(
+            st.on_rbutton_up(pt(500, 620), 70, 4030),
+            ReleaseOutcome::Cancelled { hide_hud: false }
+        );
+        assert_eq!(st.last_replay_tick, 0);
+
+        // 5. 紧接着的同位置远控普通右键单击不会被防回声窗口误判，仍正常回放
+        assert_eq!(
+            st.on_rbutton_down(pt(500, 620), LLMHF_INJECTED, 4045, || 1.0),
+            Some(false)
+        );
+        assert_eq!(
+            st.on_rbutton_up(pt(500, 620), 70, 4065),
+            ReleaseOutcome::ReplayClick { hide_hud: false }
+        );
+        assert_eq!(st.last_replay_tick, 4065);
+    }
+
+    #[test]
+    fn live_preview_matches_release_outcome_at_threshold_boundary() {
+        let mut st = State::default();
+        assert_eq!(st.on_rbutton_down(pt(500, 500), 0, 1000, || 1.0), Some(false));
+
+        // 移动到 (-35, 0)：self.last 更新为 (465, 500)，总长度 35dp 未达 70% 阈值门限（39.2dp）
+        let snap_short = st.on_mouse_move(pt(465, 500), 70).unwrap();
+        assert_eq!(snap_short.gesture, None);
+
+        // 再向左移动 6px 至 (-41, 0)：距 self.last 仅 6px (<7px)，self.pts 暂未追加但预览纳入虚拟末尾点
+        let snap_boundary = st.on_mouse_move(pt(459, 500), 70).unwrap();
+        assert_eq!(snap_boundary.gesture, Some(Gesture::Left));
+
+        // 立即在该点松手，最终裁决应与实时预览保持严格一致
+        assert_eq!(
+            st.on_rbutton_up(pt(459, 500), 70, 1040),
+            ReleaseOutcome::Recognized {
+                gesture: Gesture::Left,
+                hide_hud: true,
+            }
         );
     }
 }
