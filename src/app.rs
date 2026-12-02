@@ -72,6 +72,10 @@ const TIMER_LAUNCH_HIDE: usize = 7;
 const SHOW_SCAN_THROTTLE_SECS: u64 = 5;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FADE_DURATION_MS: f32 = 135.0;
+/// 水平拖页脱手速度计算的滑动样本窗口（毫秒）。
+const DRAG_VELOCITY_WINDOW_MS: u64 = 70;
+/// 水平拖页松手前静止超过该时长（毫秒）时速度归零，避免慢拖后误翻页。
+const DRAG_IDLE_CUTOFF_MS: u64 = 45;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_WPARAM: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC_WPARAM: usize = 0x0012;
@@ -230,6 +234,88 @@ struct IconDrag {
 
 fn inside_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// 基于近期水平拖动样本窗口计算脱手水平速度，静止超过阈值则速度归零防误翻。
+fn compute_drag_vx_at(samples: &mut VecDeque<(i32, Instant)>, now: Instant) -> f32 {
+    let Some(&(last_x, last_t)) = samples.back() else {
+        return 0.0;
+    };
+    if now.saturating_duration_since(last_t) > Duration::from_millis(DRAG_IDLE_CUTOFF_MS) {
+        return 0.0;
+    }
+    while samples.len() > 2
+        && last_t.saturating_duration_since(samples.front().unwrap().1)
+            > Duration::from_millis(DRAG_VELOCITY_WINDOW_MS)
+    {
+        samples.pop_front();
+    }
+    let &(first_x, first_t) = samples.front().unwrap();
+    let dt = last_t.saturating_duration_since(first_t).as_secs_f32();
+    if dt < 0.002 {
+        return 0.0;
+    }
+    (last_x - first_x) as f32 / dt
+}
+
+/// 计算水平拖页起算原点：仅扣除死区位移以保留快滑首帧有效位移，并在慢起步前清理按下停顿时间戳。
+fn init_drag_origin(
+    start_x: i32,
+    dx: i32,
+    thresh: i32,
+    scale: f32,
+    now: Instant,
+    samples: &mut VecDeque<(i32, Instant)>,
+) -> i32 {
+    let origin_x = start_x + dx.signum() * thresh;
+    // 若按下后先短暂静止再缓慢跨过死区，重置起算样本以免停顿期稀释后续真实滑速
+    let stale_pause = samples.len() == 1
+        && now.saturating_duration_since(samples[0].1) > Duration::from_millis(20)
+        && (dx.abs() as f32) < 24.0 * scale.max(1.0);
+    if stale_pause {
+        samples.clear();
+        samples.push_back((origin_x, now));
+    }
+    origin_x
+}
+
+/// 裁决左键水平拖动松手后的翻页方向：返回 1（下一页）、-1（上一页）或 0（回弹当前页）。
+fn decide_page_swipe(
+    slide_x: f32,
+    vx: f32,
+    span_f: f32,
+    scale: f32,
+    page: usize,
+    pages: usize,
+) -> i32 {
+    let scale = scale.max(1.0);
+    // 慢速拖动按页面跨度 22% 裁决，并限制高分宽屏逻辑上限避免慢拖行程过长
+    let dist_thresh = (span_f * 0.22).clamp(80.0 * scale, 420.0 * scale);
+    // 快速滑动采用 DPI 归一化门槛：独立于宽屏总宽，兼顾省力短甩与防误触
+    let flick_projected = slide_x + vx * 0.16;
+    let flick_proj_thresh = (span_f * 0.13)
+        .clamp(140.0 * scale, 210.0 * scale)
+        .min(dist_thresh);
+    let flick_min_dist = 28.0 * scale;
+    let flick_min_vx = 450.0 * scale;
+
+    if page + 1 < pages
+        && (slide_x < -dist_thresh
+            || (slide_x < -flick_min_dist
+                && vx < -flick_min_vx
+                && flick_projected < -flick_proj_thresh))
+    {
+        return 1;
+    }
+    if page > 0
+        && (slide_x > dist_thresh
+            || (slide_x > flick_min_dist
+                && vx > flick_min_vx
+                && flick_projected > flick_proj_thresh))
+    {
+        return -1;
+    }
+    0
 }
 
 /// 根据扫描目录与用户配置构建启动台主视图（独立应用按中英文拼音字母排序在前，文件夹按字母排序在后，文件夹内同样按字母排序）。
@@ -2423,26 +2509,35 @@ impl App {
         res.copysign(over)
     }
 
-    /// 基于近期 85ms 滑动窗口计算精确脱手水平速度，静止超过 45ms 则速度归零防误翻。
-    fn compute_drag_vx(&mut self) -> f32 {
-        let now = Instant::now();
+    /// 记录一次水平拖页采样点，同步更新当前页面位移与相邻翻页预览页。
+    fn update_page_drag_sample(&mut self, pt_x: i32, now: Instant) {
+        if self.drag_samples.back().copied() != Some((pt_x, now)) {
+            self.drag_samples.push_back((pt_x, now));
+        }
         while self.drag_samples.len() > 2
-            && now.duration_since(self.drag_samples.front().unwrap().1) > Duration::from_millis(85)
+            && now.saturating_duration_since(self.drag_samples.front().unwrap().1)
+                > Duration::from_millis(DRAG_VELOCITY_WINDOW_MS)
         {
             self.drag_samples.pop_front();
         }
-        let Some(&(last_x, last_t)) = self.drag_samples.back() else {
-            return 0.0;
+
+        let pages = self.pages();
+        let span = self.layout.grid_span_w.max(1);
+        let span_f = span as f32;
+        let raw = self.drag_base_x + (pt_x - self.drag_origin_x) as f32;
+        let off = if (raw > 0.0 && self.page == 0) || (raw < 0.0 && self.page + 1 >= pages) {
+            Self::rubber_band(raw, span_f)
+        } else {
+            raw.clamp(-span_f, span_f)
         };
-        if now.duration_since(last_t) > Duration::from_millis(45) {
-            return 0.0;
-        }
-        let &(first_x, first_t) = self.drag_samples.front().unwrap();
-        let dt = last_t.duration_since(first_t).as_secs_f32();
-        if dt < 0.002 {
-            return 0.0;
-        }
-        (last_x - first_x) as f32 / dt
+        self.slide_x = off;
+        self.slide_neighbor = if off > 0.5 && self.page > 0 {
+            Some((self.page - 1, -span))
+        } else if off < -0.5 && self.page + 1 < pages {
+            Some((self.page + 1, span))
+        } else {
+            None
+        };
     }
 
     fn cancel_tooltip(&mut self) {
@@ -3429,10 +3524,18 @@ impl App {
                     let dx = pt.x - self.drag_start_x;
                     let dy = pt.y - self.drag_start_y;
                     let thresh = (6.0 * self.scale).round() as i32;
+                    let now = Instant::now();
                     if !self.drag_moved && dx.abs() >= thresh && dx.abs() >= dy.abs() {
                         self.drag_moved = true;
-                        // 以越过阈值瞬间的坐标为起点，彻底消除拖页起步瞬间的跳变
-                        self.drag_origin_x = pt.x;
+                        // 仅扣除起动死区位移，保留快速甩动首帧的有效拖动距离并剔除按下停顿干扰
+                        self.drag_origin_x = init_drag_origin(
+                            self.drag_start_x,
+                            dx,
+                            thresh,
+                            self.scale,
+                            now,
+                            &mut self.drag_samples,
+                        );
                         self.pressed = None;
                         self.pressed_cell = None;
                         self.hover = None;
@@ -3447,32 +3550,7 @@ impl App {
                         self.request_page_icons();
                     }
                     if self.drag_moved {
-                        let now = Instant::now();
-                        self.drag_samples.push_back((pt.x, now));
-                        while self.drag_samples.len() > 2
-                            && now.duration_since(self.drag_samples.front().unwrap().1)
-                                > Duration::from_millis(85)
-                        {
-                            self.drag_samples.pop_front();
-                        }
-
-                        let pages = self.pages();
-                        let span = self.layout.grid_span_w.max(1);
-                        let span_f = span as f32;
-                        let raw = self.drag_base_x + (pt.x - self.drag_origin_x) as f32;
-                        let off = if (raw > 0.0 && self.page == 0) || (raw < 0.0 && self.page + 1 >= pages) {
-                            Self::rubber_band(raw, span_f)
-                        } else {
-                            raw.clamp(-span_f, span_f)
-                        };
-                        self.slide_x = off;
-                        self.slide_neighbor = if off > 0.5 && self.page > 0 {
-                            Some((self.page - 1, -span))
-                        } else if off < -0.5 && self.page + 1 < pages {
-                            Some((self.page + 1, span))
-                        } else {
-                            None
-                        };
+                        self.update_page_drag_sample(pt.x, now);
                         self.invalidate_grid();
                     }
                     return LRESULT(0);
@@ -3702,34 +3780,60 @@ impl App {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
+                    let now = Instant::now();
+                    // 若滑速极快或消息合并导致移动事件未越过死区，在松手瞬间补判一次拖动起动
+                    if !self.drag_moved {
+                        let dx = pt.x - self.drag_start_x;
+                        let dy = pt.y - self.drag_start_y;
+                        let thresh = (6.0 * self.scale).round() as i32;
+                        if dx.abs() >= thresh && dx.abs() >= dy.abs() {
+                            self.drag_moved = true;
+                            self.drag_origin_x = init_drag_origin(
+                                self.drag_start_x,
+                                dx,
+                                thresh,
+                                self.scale,
+                                now,
+                                &mut self.drag_samples,
+                            );
+                            self.pressed = None;
+                            self.pressed_cell = None;
+                            self.hover = None;
+                            self.hover_btn = None;
+                            self.cancel_tooltip();
+                            self.request_page_icons();
+                        }
+                    }
                     if self.drag_moved {
                         self.drag_moved = false;
+                        // 仅当松手位置不同于末次移动采样时补采末段位移，避免原地停顿松手刷新时间戳
+                        if self.drag_samples.back().map(|s| s.0) != Some(pt.x) {
+                            self.update_page_drag_sample(pt.x, now);
+                        }
                         let pages = self.pages();
                         let span = self.layout.grid_span_w.max(1);
                         let span_f = span as f32;
-                        let vx = self.compute_drag_vx().clamp(-6000.0 * self.scale, 6000.0 * self.scale);
-                        let projected = self.slide_x + vx * 0.14;
-                        let dist_thresh = (span_f * 0.25).max(80.0 * self.scale);
-                        let go_next = self.page + 1 < pages
-                            && (self.slide_x < -dist_thresh
-                                || (projected < -dist_thresh && self.slide_x < -12.0 * self.scale));
-                        let go_prev = self.page > 0
-                            && (self.slide_x > dist_thresh
-                                || (projected > dist_thresh && self.slide_x > 12.0 * self.scale));
-                        if go_next {
-                            let old = self.page;
-                            self.page += 1;
-                            self.selected = None;
-                            self.slide_neighbor = Some((old, -span));
-                            self.slide_x += span_f;
-                            self.request_page_icons();
-                        } else if go_prev {
-                            let old = self.page;
-                            self.page -= 1;
-                            self.selected = None;
-                            self.slide_neighbor = Some((old, span));
-                            self.slide_x -= span_f;
-                            self.request_page_icons();
+                        let vx = compute_drag_vx_at(&mut self.drag_samples, now)
+                            .clamp(-6000.0 * self.scale, 6000.0 * self.scale);
+                        match decide_page_swipe(self.slide_x, vx, span_f, self.scale, self.page, pages)
+                        {
+                            1 => {
+                                let old = self.page;
+                                self.page += 1;
+                                self.selected = None;
+                                self.slide_neighbor = Some((old, -span));
+                                self.slide_x += span_f;
+                                self.request_page_icons();
+                            }
+                            -1 => {
+                                let old = self.page;
+                                self.page -= 1;
+                                self.selected = None;
+                                self.slide_neighbor = Some((old, span));
+                                self.slide_x -= span_f;
+                                self.request_page_icons();
+                            }
+                            _ => {}
                         }
                         self.slide_vx = vx;
                         self.drag_base_x = 0.0;
@@ -4293,5 +4397,153 @@ mod tests {
             }
             assert!(gray_pixels > 40);
         }
+    }
+
+    #[test]
+    fn page_swipe_triggers_on_short_fast_flick_and_blocks_jitter() {
+        // 覆盖 1080p、2K(125%)、4K(150%)、带鱼屏与小屏逻辑跨度
+        let cases = [
+            (1920.0f32, 1.0f32),
+            (2560.0, 1.25),
+            (3840.0, 1.5),
+            (3440.0, 1.0),
+            (600.0, 1.0),
+        ];
+
+        for (span_f, scale) in cases {
+            // 1. 轻松快速短滑（55dp @ 1000dp/s 与 40dp @ 1200dp/s）均可双向翻页
+            assert_eq!(
+                decide_page_swipe(-55.0 * scale, -1000.0 * scale, span_f, scale, 1, 3),
+                1,
+                "span={span_f}, scale={scale} 应允许短距离快速滑向下一页"
+            );
+            assert_eq!(
+                decide_page_swipe(55.0 * scale, 1000.0 * scale, span_f, scale, 1, 3),
+                -1,
+                "span={span_f}, scale={scale} 应允许短距离快速滑向上一页"
+            );
+            assert_eq!(
+                decide_page_swipe(-40.0 * scale, -1200.0 * scale, span_f, scale, 1, 3),
+                1,
+                "span={span_f}, scale={scale} 应允许极速短甩翻向下一页"
+            );
+            assert_eq!(
+                decide_page_swipe(40.0 * scale, 1200.0 * scale, span_f, scale, 1, 3),
+                -1,
+                "span={span_f}, scale={scale} 应允许极速短甩翻向上一页"
+            );
+
+            // 2. 微小抖动（20dp < 28dp 最小位移门槛）即使速度很快也回弹
+            assert_eq!(
+                decide_page_swipe(-20.0 * scale, -1500.0 * scale, span_f, scale, 1, 3),
+                0
+            );
+            assert_eq!(
+                decide_page_swipe(20.0 * scale, 1500.0 * scale, span_f, scale, 1, 3),
+                0
+            );
+
+            // 3. 慢速小幅拖动 / 试探拖动不翻页
+            assert_eq!(
+                decide_page_swipe(-120.0 * scale, -250.0 * scale, span_f, scale, 1, 3),
+                0
+            );
+            assert_eq!(
+                decide_page_swipe(-110.0 * scale, 0.0, span_f, scale, 1, 3),
+                0
+            );
+
+            // 4. 先向左拖再向右回拉松手时，即使曾拉过一段距离也回弹取消翻页
+            assert_eq!(
+                decide_page_swipe(-100.0 * scale, 800.0 * scale, span_f, scale, 1, 3),
+                0
+            );
+            assert_eq!(
+                decide_page_swipe(100.0 * scale, -800.0 * scale, span_f, scale, 1, 3),
+                0
+            );
+
+            // 5. 首页向右与末页向左边界保护不越界
+            assert_eq!(
+                decide_page_swipe(55.0 * scale, 1000.0 * scale, span_f, scale, 0, 3),
+                0
+            );
+            assert_eq!(
+                decide_page_swipe(-55.0 * scale, -1000.0 * scale, span_f, scale, 2, 3),
+                0
+            );
+
+            // 6. 慢速长距离拖动超过 dist_thresh（vx = 0）时正常翻页
+            let dist_thresh = (span_f * 0.22).clamp(80.0 * scale, 420.0 * scale);
+            assert_eq!(
+                decide_page_swipe(-(dist_thresh + 5.0 * scale), 0.0, span_f, scale, 1, 3),
+                1
+            );
+            assert_eq!(
+                decide_page_swipe(dist_thresh + 5.0 * scale, 0.0, span_f, scale, 1, 3),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn drag_velocity_and_origin_preserve_fast_flick_without_pause_dilution() {
+        let base = Instant::now();
+
+        // 1. 慢拖刚好跨过死区时，起算原点贴合当前坐标，不产生跳变
+        let mut slow_samples = VecDeque::from([(500, base)]);
+        let slow_origin = init_drag_origin(
+            500,
+            6,
+            6,
+            1.0,
+            base + Duration::from_millis(8),
+            &mut slow_samples,
+        );
+        assert_eq!(slow_origin, 506);
+        assert_eq!(slow_samples.len(), 1);
+
+        // 2. 按下后停顿 60ms 再缓慢起步（< 24dp），应清理旧按下时间戳防止稀释后续速度
+        let t_pause = base + Duration::from_millis(60);
+        let mut paused_samples = VecDeque::from([(500, base)]);
+        let paused_origin = init_drag_origin(500, -8, 6, 1.0, t_pause, &mut paused_samples);
+        assert_eq!(paused_origin, 494);
+        assert_eq!(paused_samples.len(), 1);
+        assert_eq!(paused_samples[0], (494, t_pause));
+
+        // 3. 快滑首帧直接跨出 40px 时，仅扣除 6px 死区，保留 34px 位移且保留按下起点以便测速
+        let t_fast = base + Duration::from_millis(10);
+        let mut fast_samples = VecDeque::from([(500, base)]);
+        let fast_origin = init_drag_origin(500, -40, 6, 1.0, t_fast, &mut fast_samples);
+        assert_eq!(fast_origin, 494);
+        assert_eq!(460 - fast_origin, -34);
+        assert_eq!(fast_samples.len(), 1);
+        fast_samples.push_back((460, t_fast));
+        let fast_vx = compute_drag_vx_at(&mut fast_samples, t_fast);
+        assert!((fast_vx - (-4000.0)).abs() < 1.0, "got vx={fast_vx}");
+
+        // 4. 超过 70ms 滑动窗口的旧采样应被裁剪，避免前段慢移稀释末段甩动速度
+        let mut window_samples = VecDeque::from([
+            (500, base),
+            (496, base + Duration::from_millis(50)),
+            (476, base + Duration::from_millis(80)),
+            (436, base + Duration::from_millis(100)),
+        ]);
+        let vx = compute_drag_vx_at(&mut window_samples, base + Duration::from_millis(105));
+        // 仅保留 50ms -> 80ms -> 100ms（跨度 50ms，位移 -60px），速度为 -1200 px/s
+        assert!((vx - (-1200.0)).abs() < 1.0, "got vx={vx}");
+
+        // 5. 松手前静止超过 45ms 时速度归零防误翻
+        let idle_vx = compute_drag_vx_at(&mut window_samples, base + Duration::from_millis(150));
+        assert_eq!(idle_vx, 0.0);
+
+        // 6. 极短时间间隔（< 2ms）或空队列安全返回 0.0
+        let mut empty = VecDeque::new();
+        assert_eq!(compute_drag_vx_at(&mut empty, base), 0.0);
+        let mut tiny_dt = VecDeque::from([(500, base), (480, base + Duration::from_millis(1))]);
+        assert_eq!(
+            compute_drag_vx_at(&mut tiny_dt, base + Duration::from_millis(1)),
+            0.0
+        );
     }
 }
