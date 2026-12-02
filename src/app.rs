@@ -285,16 +285,32 @@ pub fn build_grid_view(scan_entries: &[AppEntry], settings: &Settings) -> (Vec<G
     (view, all_apps)
 }
 
-/// 返回实时手势轨迹颜色：匹配有效手势时为亮青蓝色，未匹配时为中性灰色以提示松手不会生效。
-fn gesture_trail_color(matched: bool) -> crate::ui::Rgba {
-    if matched {
-        rgb(0x00AEFF, 0.96)
+/// 实时手势浮窗随系统深浅主题切换的配色方案。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GestureOverlayPalette {
+    matched_trail: crate::ui::Rgba,
+    matched_label: crate::ui::Rgba,
+    unmatched_trail: crate::ui::Rgba,
+}
+
+/// 根据 Windows 系统深浅主题返回手势轨迹与动作提示配色，保证黑/白主题下均有清晰对比度。
+fn gesture_overlay_palette(dark_theme: bool) -> GestureOverlayPalette {
+    if dark_theme {
+        GestureOverlayPalette {
+            matched_trail: rgb(0x1CB4FF, 0.96),
+            matched_label: rgb(0x29BAFF, 1.0),
+            unmatched_trail: rgb(0xA2AAB6, 0.90),
+        }
     } else {
-        rgb(0x8E939B, 0.88)
+        GestureOverlayPalette {
+            matched_trail: rgb(0x007BE0, 0.96),
+            matched_label: rgb(0x0074D4, 1.0),
+            unmatched_trail: rgb(0x666D77, 0.90),
+        }
     }
 }
 
-/// 全局手势实时轨迹与动作提示透明分层浮窗（类似 Quicker：已匹配呈亮青轨迹+文字提示，未匹配呈灰色轨迹，零点击拦截）。
+/// 全局手势实时轨迹与动作提示透明分层浮窗（类似 Quicker：已匹配呈亮蓝轨迹+文字提示，未匹配呈灰色轨迹，零点击拦截）。
 struct GestureOverlay {
     hwnd: HWND,
     target: DibTarget,
@@ -303,6 +319,7 @@ struct GestureOverlay {
     font: HFONT,
     scale: f32,
     visible: bool,
+    dark_theme: bool,
 }
 
 impl GestureOverlay {
@@ -315,7 +332,13 @@ impl GestureOverlay {
             font: HFONT::default(),
             scale: 1.0,
             visible: false,
+            dark_theme: is_dark_theme(),
         }
+    }
+
+    /// 系统主题变更时立即同步手势浮窗深浅配色状态。
+    fn refresh_theme(&mut self) {
+        self.dark_theme = is_dark_theme();
     }
 
     fn ensure_window(&mut self, hinst: HINSTANCE) -> bool {
@@ -369,6 +392,10 @@ impl GestureOverlay {
         }
         if !self.ensure_window(hinst) {
             return;
+        }
+        // 每次新一轮手势浮窗弹出前刷新一次系统主题，保证切换主题后下一笔立即生效且避免滑动逐帧读注册表
+        if !self.visible {
+            self.dark_theme = is_dark_theme();
         }
         unsafe {
             let cx = snap.cursor.x;
@@ -476,8 +503,13 @@ impl GestureOverlay {
                 .map(|p| ((p.x - win_l) as f32, (p.y - win_t) as f32))
                 .collect();
             let stroke_w = (4.2 * scale).max(2.6);
-            // 实时轨迹颜色：匹配有效手势呈亮青蓝色，未匹配呈中性灰色（复刻 Quicker 视觉）
-            let trail_col = gesture_trail_color(snap.gesture.is_some());
+            // 按当前系统深浅主题选取轨迹与动作标签配色，保证黑/白底色下均清晰醒目
+            let pal = gesture_overlay_palette(self.dark_theme);
+            let trail_col = if snap.gesture.is_some() {
+                pal.matched_trail
+            } else {
+                pal.unmatched_trail
+            };
             draw_gesture_trail(
                 &mut sf,
                 &local_pts,
@@ -500,7 +532,7 @@ impl GestureOverlay {
                     lbl,
                     self.font,
                     &local_rc,
-                    rgb(0x00AEFF, 1.0),
+                    pal.matched_label,
                     scale,
                 );
             }
@@ -3023,6 +3055,10 @@ impl App {
                 self.relayout();
                 LRESULT(0)
             }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                self.gesture_overlay.refresh_theme();
+                LRESULT(0)
+            }
             WM_DPICHANGED => {
                 let new = lparam.0 as *const RECT;
                 unsafe {
@@ -4182,43 +4218,80 @@ mod tests {
     }
 
     #[test]
-    fn gesture_trail_color_switches_between_cyan_and_gray() {
-        let matched = gesture_trail_color(true);
-        let unmatched = gesture_trail_color(false);
-
-        assert_eq!(matched, rgb(0x00AEFF, 0.96));
-        assert_eq!(unmatched, rgb(0x8E939B, 0.88));
-        // 未匹配色应为中性灰（RGB 通道彼此接近且明显不同于亮青蓝色）
-        assert!((unmatched.0 - unmatched.1).abs() < 0.08);
-        assert!((unmatched.1 - unmatched.2).abs() < 0.08);
-        assert!(unmatched.0 > 0.4 && unmatched.0 < 0.7);
-        assert!(matched.2 - matched.0 > 0.8);
-
-        // 验证未匹配灰色轨迹写入透明 Surface 后满足预乘 alpha 不变式且确实渲染出中性灰像素
-        let (w, h) = (120, 120);
-        let mut buf = vec![0u32; w * h];
-        let mut sf = crate::ui::Surface {
-            w,
-            h,
-            ptr: buf.as_mut_ptr(),
-            clip: None,
-        };
-        let mut cov = Vec::new();
-        let pts = [(20.0, 20.0), (40.0, 70.0), (80.0, 95.0)];
-        draw_gesture_trail(&mut sf, &pts, 5.0, unmatched, w as i32, h as i32, &mut cov);
-
-        let mut gray_pixels = 0usize;
-        for &px in &buf {
-            let a = (px >> 24) & 0xFF;
-            let r = (px >> 16) & 0xFF;
-            let g = (px >> 8) & 0xFF;
-            let b = px & 0xFF;
-            assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated: {px:#010X}");
-            if a > 128 {
-                assert!(r.abs_diff(g) <= 20 && g.abs_diff(b) <= 20);
-                gray_pixels += 1;
+    fn gesture_overlay_palette_adapts_to_light_and_dark_themes() {
+        fn srgb_to_linear(c: f32) -> f32 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
             }
         }
-        assert!(gray_pixels > 40);
+        fn rel_luma(r: f32, g: f32, b: f32) -> f32 {
+            0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+        }
+        fn contrast_over_bg(fg: crate::ui::Rgba, bg: (f32, f32, f32)) -> f32 {
+            let a = fg.3.clamp(0.0, 1.0);
+            let r = fg.0 * a + bg.0 * (1.0 - a);
+            let g = fg.1 * a + bg.1 * (1.0 - a);
+            let b = fg.2 * a + bg.2 * (1.0 - a);
+            let l1 = rel_luma(r, g, b);
+            let l2 = rel_luma(bg.0, bg.1, bg.2);
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+
+        let light = gesture_overlay_palette(false);
+        let dark = gesture_overlay_palette(true);
+
+        // 1. 浅色（白底）主题下保持足够对比度
+        let white_bg = (1.0, 1.0, 1.0);
+        assert!(contrast_over_bg(light.matched_trail, white_bg) >= 3.8);
+        assert!(contrast_over_bg(light.matched_label, white_bg) >= 3.8);
+        assert!(contrast_over_bg(light.unmatched_trail, white_bg) >= 3.8);
+
+        // 2. 深色（暗底）主题下保持更高可读性
+        let dark_bg = (30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0);
+        assert!(contrast_over_bg(dark.matched_trail, dark_bg) >= 5.5);
+        assert!(contrast_over_bg(dark.matched_label, dark_bg) >= 5.5);
+        assert!(contrast_over_bg(dark.unmatched_trail, dark_bg) >= 5.5);
+
+        // 3. 两种主题下未匹配色均为中性灰（且浅色模式灰显著深于深色模式灰），已匹配色均保持蓝色调
+        for gray in [light.unmatched_trail, dark.unmatched_trail] {
+            assert!((gray.0 - gray.1).abs() < 0.08);
+            assert!((gray.1 - gray.2).abs() < 0.08);
+        }
+        assert!(light.unmatched_trail.0 < dark.unmatched_trail.0 - 0.15);
+        for blue in [light.matched_trail, dark.matched_trail] {
+            assert!(blue.2 - blue.0 > 0.7);
+        }
+
+        // 4. 分别渲染浅色/深色未匹配灰色轨迹，验证预乘 alpha 不变式及非零中性灰像素
+        let (w, h) = (120, 120);
+        let mut buf = vec![0u32; w * h];
+        let mut cov = Vec::new();
+        let pts = [(20.0, 20.0), (40.0, 70.0), (80.0, 95.0)];
+        for unmatched in [light.unmatched_trail, dark.unmatched_trail] {
+            buf.fill(0);
+            let mut sf = crate::ui::Surface {
+                w,
+                h,
+                ptr: buf.as_mut_ptr(),
+                clip: None,
+            };
+            draw_gesture_trail(&mut sf, &pts, 5.0, unmatched, w as i32, h as i32, &mut cov);
+
+            let mut gray_pixels = 0usize;
+            for &px in &buf {
+                let a = (px >> 24) & 0xFF;
+                let r = (px >> 16) & 0xFF;
+                let g = (px >> 8) & 0xFF;
+                let b = px & 0xFF;
+                assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated: {px:#010X}");
+                if a > 128 {
+                    assert!(r.abs_diff(g) <= 22 && g.abs_diff(b) <= 22);
+                    gray_pixels += 1;
+                }
+            }
+            assert!(gray_pixels > 40);
+        }
     }
 }

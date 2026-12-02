@@ -541,3 +541,58 @@ pub fn relaunch_unelevated(args: &str) -> Result<(), String> {
         SW_SHOWNORMAL.0,
     )
 }
+
+/// 读取 Windows 个性化主题注册表中的 DWORD 值。
+fn read_personalize_dword(value_name: PCWSTR) -> Option<u32> {
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, REG_VALUE_TYPE, RRF_RT_REG_DWORD,
+    };
+
+    let mut val = 0u32;
+    let mut ty = REG_VALUE_TYPE(0);
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            value_name,
+            RRF_RT_REG_DWORD,
+            Some(&mut ty),
+            Some(&mut val as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    };
+    if r == ERROR_SUCCESS && size == std::mem::size_of::<u32>() as u32 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// 根据注册表应用主题与系统主题标志判断是否处于深色模式（0 表示深色，1 表示浅色）。
+fn dark_theme_from_reg_values(apps_use_light: Option<u32>, system_uses_light: Option<u32>) -> bool {
+    matches!(apps_use_light.or(system_uses_light), Some(0))
+}
+
+/// 检测当前 Windows 系统是否处于深色（黑色）主题。
+pub fn is_dark_theme() -> bool {
+    dark_theme_from_reg_values(
+        read_personalize_dword(w!("AppsUseLightTheme")),
+        read_personalize_dword(w!("SystemUsesLightTheme")),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_theme_detection_prioritizes_app_theme_and_falls_back() {
+        assert!(dark_theme_from_reg_values(Some(0), Some(1)));
+        assert!(!dark_theme_from_reg_values(Some(1), Some(0)));
+        assert!(dark_theme_from_reg_values(None, Some(0)));
+        assert!(!dark_theme_from_reg_values(None, Some(1)));
+        assert!(!dark_theme_from_reg_values(None, None));
+        let _ = is_dark_theme();
+    }
+}
