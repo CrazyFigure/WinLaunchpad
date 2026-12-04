@@ -2358,7 +2358,7 @@ pub fn draw_gesture_trail(
     }
 }
 
-/// 将 GDI 文字按灰度遮罩合成到全透明分层窗口 Surface（带柔和微阴影，兼顾深浅壁纸清晰度）。
+/// 将 GDI 文字按灰度遮罩直接合成为清晰纯色文字到全透明分层窗口 Surface（不叠加黑色下沉阴影，避免边缘发灰重影）。
 pub fn draw_transparent_text(
     surface: &mut Surface,
     scratch: &mut DibTarget,
@@ -2368,7 +2368,7 @@ pub fn draw_transparent_text(
     col: Rgba,
     scale: f32,
 ) {
-    draw_transparent_text_ex(surface, scratch, text, font, rect, col, TextAlign::Left, true, scale);
+    draw_transparent_text_ex(surface, scratch, text, font, rect, col, TextAlign::Left, false, scale);
 }
 
 /// 将 GDI 文字按指定对齐方式与可选微阴影合成到透明分层表面。
@@ -2819,5 +2819,48 @@ mod tests {
         }
         scratch.release();
         canvas.release();
+    }
+
+    #[test]
+    fn transparent_text_renders_without_dark_shadow() {
+        let (w, h) = (180, 48);
+        let mut buf = vec![0u32; w * h];
+        let mut sf = Surface {
+            w,
+            h,
+            ptr: buf.as_mut_ptr(),
+            clip: None,
+        };
+        let mut scratch = DibTarget::default();
+        let font = make_font(20, 600);
+        let rc = RECT {
+            left: 8,
+            top: 6,
+            right: w as i32 - 8,
+            bottom: h as i32 - 6,
+        };
+        draw_transparent_text(&mut sf, &mut scratch, "打开启动台", font, &rc, rgb(0x00AEFF, 1.0), 1.0);
+
+        let mut cyan_pixels = 0usize;
+        for &px in &buf {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated: {px:#010X}");
+            if a > 0 {
+                // 不应存在黑色投影像素（纯黑阴影像素的蓝通道 b 为 0）
+                assert!(b * 2 >= a, "unexpected dark shadow pixel: {px:#010X}");
+            }
+            if a > 128 {
+                cyan_pixels += 1;
+            }
+        }
+        assert!(cyan_pixels > 20, "expected crisp cyan text pixels, got {cyan_pixels}");
+
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        scratch.release();
     }
 }

@@ -379,19 +379,19 @@ struct GestureOverlayPalette {
     unmatched_trail: crate::ui::Rgba,
 }
 
-/// 根据 Windows 系统深浅主题返回手势轨迹与动作提示配色，保证黑/白主题下均有清晰对比度。
+/// 根据 Windows 系统深浅主题返回手势轨迹与动作提示配色：浅色模式沿用清爽亮青蓝与干净中性灰，深色模式保持同色相通透亮青与浅银灰。
 fn gesture_overlay_palette(dark_theme: bool) -> GestureOverlayPalette {
     if dark_theme {
         GestureOverlayPalette {
-            matched_trail: rgb(0x1CB4FF, 0.96),
-            matched_label: rgb(0x29BAFF, 1.0),
-            unmatched_trail: rgb(0xA2AAB6, 0.90),
+            matched_trail: rgb(0x22B8FF, 0.96),
+            matched_label: rgb(0x38C2FF, 1.0),
+            unmatched_trail: rgb(0xA4ACB8, 0.90),
         }
     } else {
         GestureOverlayPalette {
-            matched_trail: rgb(0x007BE0, 0.96),
-            matched_label: rgb(0x0074D4, 1.0),
-            unmatched_trail: rgb(0x666D77, 0.90),
+            matched_trail: rgb(0x00AEFF, 0.96),
+            matched_label: rgb(0x00AEFF, 1.0),
+            unmatched_trail: rgb(0x8E939B, 0.88),
         }
     }
 }
@@ -4346,11 +4346,14 @@ mod tests {
         let light = gesture_overlay_palette(false);
         let dark = gesture_overlay_palette(true);
 
-        // 1. 浅色（白底）主题下保持足够对比度
+        // 1. 浅色（白底）主题精准恢复原版清爽亮青蓝与干净中性灰，并保持足够白底可见对比度
+        assert_eq!(light.matched_trail, rgb(0x00AEFF, 0.96));
+        assert_eq!(light.matched_label, rgb(0x00AEFF, 1.0));
+        assert_eq!(light.unmatched_trail, rgb(0x8E939B, 0.88));
         let white_bg = (1.0, 1.0, 1.0);
-        assert!(contrast_over_bg(light.matched_trail, white_bg) >= 3.8);
-        assert!(contrast_over_bg(light.matched_label, white_bg) >= 3.8);
-        assert!(contrast_over_bg(light.unmatched_trail, white_bg) >= 3.8);
+        assert!(contrast_over_bg(light.matched_trail, white_bg) >= 2.3);
+        assert!(contrast_over_bg(light.matched_label, white_bg) >= 2.3);
+        assert!(contrast_over_bg(light.unmatched_trail, white_bg) >= 2.3);
 
         // 2. 深色（暗底）主题下保持更高可读性
         let dark_bg = (30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0);
@@ -4358,12 +4361,12 @@ mod tests {
         assert!(contrast_over_bg(dark.matched_label, dark_bg) >= 5.5);
         assert!(contrast_over_bg(dark.unmatched_trail, dark_bg) >= 5.5);
 
-        // 3. 两种主题下未匹配色均为中性灰（且浅色模式灰显著深于深色模式灰），已匹配色均保持蓝色调
+        // 3. 两种主题下未匹配色均为中性灰（且浅色模式灰深于深色模式灰），已匹配色均保持亮青蓝色调
         for gray in [light.unmatched_trail, dark.unmatched_trail] {
             assert!((gray.0 - gray.1).abs() < 0.08);
             assert!((gray.1 - gray.2).abs() < 0.08);
         }
-        assert!(light.unmatched_trail.0 < dark.unmatched_trail.0 - 0.15);
+        assert!(light.unmatched_trail.0 < dark.unmatched_trail.0 - 0.05);
         for blue in [light.matched_trail, dark.matched_trail] {
             assert!(blue.2 - blue.0 > 0.7);
         }
