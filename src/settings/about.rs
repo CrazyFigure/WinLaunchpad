@@ -216,13 +216,14 @@ impl Layout {
             right: content.left + s(end),
             ..footer
         };
-        let hero = band(0, 98);
-        let update = band(110, 218);
+        // 紧凑排布头部信息与更新卡片，为下方更新日志留出更多可视行数。
+        let hero = band(0, 86);
+        let update = band(96, 192);
         let button = RECT {
             left: update.right - s(122),
             right: update.right - s(16),
-            top: update.top + s(14),
-            bottom: update.top + s(50),
+            top: update.top + s(11),
+            bottom: update.top + s(45),
         };
         let details_button = RECT {
             left: button.left - s(8) - s(88),
@@ -232,7 +233,7 @@ impl Layout {
         };
         let auto_row = RECT {
             left: update.left,
-            top: update.top + s(64),
+            top: update.top + s(56),
             right: update.right,
             bottom: update.bottom,
         };
@@ -240,12 +241,12 @@ impl Layout {
         let th = s(24);
         let auto_toggle = RECT {
             left: update.right - s(16) - tw,
-            top: auto_row.top + (s(44) - th) / 2,
+            top: auto_row.top + (s(40) - th) / 2,
             right: update.right - s(16),
-            bottom: auto_row.top + (s(44) + th) / 2,
+            bottom: auto_row.top + (s(40) + th) / 2,
         };
         let history = RECT {
-            top: content.top + s(230),
+            top: content.top + s(202),
             ..content
         };
         Self {
@@ -258,9 +259,9 @@ impl Layout {
             history,
             viewport: RECT {
                 left: history.left + s(12),
-                top: history.top + s(44),
+                top: history.top + s(38),
                 right: history.right - s(12),
-                bottom: history.bottom - s(10),
+                bottom: history.bottom - s(8),
             },
             links: [
                 (Action::GitHub, link(0, 108), "GitHub 仓库"),
@@ -339,16 +340,16 @@ pub(super) fn paint(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC)
     sf.fill_rrect(&l.hero, 14.0 * s, rgb(0xF1F6FF, 1.0));
     draw_app_badge(
         sf,
-        (l.hero.left + p(55)) as f32,
-        (l.hero.top + p(52)) as f32,
-        64.0 * s,
+        (l.hero.left + p(49)) as f32,
+        (l.hero.top + p(43)) as f32,
+        56.0 * s,
         s,
     );
     draw_text(
         dc,
         "WinLaunchpad",
         dlg.font_about_title,
-        &region(l.hero, 102, 17, 18, 36),
+        &region(l.hero, 92, 10, 18, 32),
         primary,
         TextAlign::Left,
         true,
@@ -359,7 +360,7 @@ pub(super) fn paint(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC)
         dc,
         &version,
         dlg.font_section,
-        &region(l.hero, 103, 53, 18, 20),
+        &region(l.hero, 93, 42, 18, 19),
         rgb(0x195CB0, 1.0),
         TextAlign::Left,
         true,
@@ -369,7 +370,7 @@ pub(super) fn paint(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC)
         dc,
         "Windows 11 轻量应用启动台",
         dlg.font_body,
-        &region(l.hero, 103, 74, 18, 19),
+        &region(l.hero, 93, 61, 18, 18),
         muted,
         TextAlign::Left,
         true,
@@ -398,7 +399,7 @@ pub(super) fn paint(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC)
         dc,
         "软件更新",
         dlg.font_section,
-        &region(l.update, 16, 13, text_right_pad, 22),
+        &region(l.update, 16, 9, text_right_pad, 20),
         primary,
         TextAlign::Left,
         true,
@@ -418,7 +419,7 @@ pub(super) fn paint(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC)
         dc,
         status,
         dlg.font_body,
-        &region(l.update, 16, 36, text_right_pad, 22),
+        &region(l.update, 16, 30, text_right_pad, 19),
         status_color,
         TextAlign::Left,
         true,
@@ -517,7 +518,7 @@ pub(super) fn paint(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC)
         dc,
         "更新日志",
         dlg.font_section,
-        &region(l.history, 16, 10, 16, 28),
+        &region(l.history, 16, 8, 16, 26),
         primary,
         TextAlign::Left,
         true,
@@ -555,5 +556,17 @@ mod tests {
         let list = notes();
         assert!(!list.is_empty());
         assert_eq!(list[0].version, update::VERSION);
+    }
+
+    #[test]
+    fn layout_allocates_expanded_changelog_viewport() {
+        let content = RECT { left: 194, top: 62, right: 798, bottom: 572 };
+        let footer = RECT { left: 194, top: 597, right: 306, bottom: 629 };
+        let layout = Layout::new(content, footer, 1.0);
+        assert!(layout.hero.bottom < layout.update.top);
+        assert!(layout.update.bottom < layout.history.top);
+        assert!(layout.viewport.top > layout.history.top);
+        assert!(layout.viewport.bottom < layout.history.bottom);
+        assert_eq!(layout.viewport.bottom - layout.viewport.top, 262);
     }
 }

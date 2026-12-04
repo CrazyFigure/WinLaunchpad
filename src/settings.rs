@@ -1471,8 +1471,6 @@ fn open_tab(app: &mut App, initial_tab: Tab) {
         dlg.rebuild_fonts();
         dlg.rebuild_groups(&*ptr);
 
-        let cw = (820.0 * scale).round() as i32;
-        let ch = (560.0 * scale).round() as i32;
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(
@@ -1484,8 +1482,18 @@ fn open_tab(app: &mut App, initial_tab: Tab) {
             ..Default::default()
         };
         let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi);
-        let x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - cw) / 2;
-        let y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - ch) / 2;
+        let mut cw = (820.0 * scale).round() as i32;
+        // 适度加高设置窗口（640dp）以扩大列表与更新日志可视范围，并按当前显示器工作区兜底限幅。
+        let mut ch = (640.0 * scale).round() as i32;
+        let work_w = mi.rcWork.right - mi.rcWork.left;
+        let work_h = mi.rcWork.bottom - mi.rcWork.top;
+        if work_w > 0 && work_h > 0 {
+            let margin = (24.0 * scale).round() as i32;
+            cw = cw.min((work_w - margin).max(480));
+            ch = ch.min((work_h - margin).max(480));
+        }
+        let x = mi.rcWork.left + (work_w - cw) / 2;
+        let y = mi.rcWork.top + (work_h - ch) / 2;
         // 必须启用 WS_CLIPCHILDREN，防止父窗口重绘 BitBlt 覆盖 search_edit 子窗口导致闪烁
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
