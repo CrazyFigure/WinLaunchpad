@@ -325,7 +325,7 @@ pub fn compute_layout(w: i32, h: i32, scale: f32, icon_size_dp: i32, grid_cols: 
         bottom: sy + sh - s(5.0),
     };
 
-    // 右上角圆角玻璃图标按钮（📁+ 新建文件夹、+ 添加、⚙ 设置）
+    // 右上角圆角玻璃图标按钮（+ 添加、📁+ 新建文件夹、⚙ 设置）
     let btn_sz = s(32.0);
     let margin_r = s(28.0);
     l.settings_btn = RECT {
@@ -334,16 +334,16 @@ pub fn compute_layout(w: i32, h: i32, scale: f32, icon_size_dp: i32, grid_cols: 
         right: w - margin_r,
         bottom: sy + btn_sz,
     };
-    l.add_btn = RECT {
+    l.new_folder_btn = RECT {
         left: l.settings_btn.left - btn_sz - s(10.0),
         top: sy,
         right: l.settings_btn.left - s(10.0),
         bottom: sy + btn_sz,
     };
-    l.new_folder_btn = RECT {
-        left: l.add_btn.left - btn_sz - s(10.0),
+    l.add_btn = RECT {
+        left: l.new_folder_btn.left - btn_sz - s(10.0),
         top: sy,
-        right: l.add_btn.left - s(10.0),
+        right: l.new_folder_btn.left - s(10.0),
         bottom: sy + btn_sz,
     };
 
@@ -1329,10 +1329,10 @@ impl Renderer {
                 );
             }
 
-            // 2. 右上角圆角玻璃图标按钮（📁+ 新建文件夹、+ 添加、⚙ 设置），随壁纸明暗自适应玻璃质感
+            // 2. 右上角圆角玻璃图标按钮（+ 添加、📁+ 新建文件夹、⚙ 设置），随壁纸明暗自适应玻璃质感
             for (r, hit) in [
-                (&layout.new_folder_btn, Hit::NewFolder),
                 (&layout.add_btn, Hit::Add),
+                (&layout.new_folder_btn, Hit::NewFolder),
                 (&layout.settings_btn, Hit::Settings),
             ] {
                 let is_hov = f.hover_btn == Some(hit);
@@ -1806,8 +1806,8 @@ mod tests {
     #[test]
     fn top_buttons_and_folder_layout_hit_tests_work() {
         let l = compute_layout(1920, 1080, 1.25, 56, 0, 0);
-        assert!(l.new_folder_btn.right < l.add_btn.left);
-        assert!(l.search.right < l.new_folder_btn.left);
+        assert!(l.add_btn.right < l.new_folder_btn.left);
+        assert!(l.search.right < l.add_btn.left);
         let cx = (l.new_folder_btn.left + l.new_folder_btn.right) / 2;
         let cy = (l.new_folder_btn.top + l.new_folder_btn.bottom) / 2;
         assert_eq!(hit_test(&l, cx, cy, 0, 1, 1.25), Hit::NewFolder);
