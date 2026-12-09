@@ -27,7 +27,9 @@ use crate::win32::{exe_path, fnv1a64, wide};
 pub const WM_APP_ICON: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
 /// 统一落盘高清主图标尺寸，保证高分屏与全部图标大小档位下均采用高质量降采样。
 pub const MASTER_ICON_SIZE: u32 = 192;
-const ICON_CACHE_MAGIC: &[u8; 4] = b"WLI5";
+// 图标归一化规则变化时更新磁盘缓存版本，避免复用旧规则生成的像素。
+const ICON_CACHE_VERSION: &str = "v6";
+const ICON_CACHE_MAGIC: &[u8; 4] = b"WLI6";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub type IconKey = (String, u32);
@@ -76,11 +78,9 @@ impl IconWorker {
         MASTER_ICON_SIZE
     }
 
-    /// 计算磁盘缓存路径（v5 统一 192px Lanczos3 主图格式）。
+    /// 计算当前版本 192px 主图的磁盘缓存路径。
     pub fn cache_path(cache_dir: &Path, key: &str, _size: u32) -> PathBuf {
-        let sig = format!("v5|{}|{}", key.to_lowercase(), MASTER_ICON_SIZE);
-        let h = fnv1a64(sig.as_bytes());
-        cache_dir.join(format!("v5_{h:016x}.icache"))
+        master_cache_path(cache_dir, key, ICON_CACHE_VERSION)
     }
 
     /// 删除指定 `icon_key` 在磁盘缓存中的全部版本与尺寸条目。
@@ -89,6 +89,7 @@ impl IconWorker {
             return;
         }
         let _ = std::fs::remove_file(Self::cache_path(cache_dir, key, MASTER_ICON_SIZE));
+        let _ = std::fs::remove_file(master_cache_path(cache_dir, key, "v5"));
         for bucket in [64u32, 96, 128, 160] {
             for prefix in ["v4_", "v3_", "v2_", ""] {
                 let sig = if prefix.is_empty() {
@@ -151,6 +152,13 @@ impl IconWorker {
     }
 }
 
+/// 统一主图的缓存签名同时包含生成规则的版本和像素尺寸。
+fn master_cache_path(cache_dir: &Path, key: &str, version: &str) -> PathBuf {
+    let sig = format!("{version}|{}|{}", key.to_lowercase(), MASTER_ICON_SIZE);
+    let h = fnv1a64(sig.as_bytes());
+    cache_dir.join(format!("{version}_{h:016x}.icache"))
+}
+
 fn read_cache_file(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
     let data = std::fs::read(path).ok()?;
     if data.len() < 12 || &data[0..4] != ICON_CACHE_MAGIC {
@@ -195,13 +203,14 @@ fn post_icon(hwnd: HWND, key: String, size: u32, extracted: Option<(Vec<u8>, u32
     }
 }
 
-/// 清理历史旧版本（v4 及更早）遗留 `.icache` 文件，避免升级后占用额外磁盘空间。
+/// 清理旧规则生成的 `.icache` 文件，避免升级后占用额外磁盘空间。
 fn cleanup_legacy_cache(cache_dir: &Path) {
     let Ok(rd) = std::fs::read_dir(cache_dir) else { return };
+    let current_prefix = format!("{ICON_CACHE_VERSION}_");
     for ent in rd.flatten() {
         let p = ent.path();
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
-        if name.ends_with(".icache") && !name.starts_with("v5_") {
+        if name.ends_with(".icache") && !name.starts_with(&current_prefix) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -434,9 +443,11 @@ fn normalize_and_premultiply(
     // 1. 优先以核心不透明像素（alpha >= 170）定位图形边界，裁掉外圈淡透明投影，避免视觉缩水
     let (mut cmin_x, mut cmin_y, mut cmax_x, mut cmax_y) = (iw, ih, -1i32, -1i32);
     let (mut lmin_x, mut lmin_y, mut lmax_x, mut lmax_y) = (iw, ih, -1i32, -1i32);
+    let mut peak_alpha = 0u8;
     for y in 0..ih {
         for x in 0..iw {
             let a = at(x, y)[3];
+            peak_alpha = peak_alpha.max(a);
             if a >= 170 {
                 cmin_x = cmin_x.min(x);
                 cmin_y = cmin_y.min(y);
@@ -509,7 +520,9 @@ fn normalize_and_premultiply(
     let edge_opaque = at(min_x + cw_i / 2, min_y + 2)[3] > 200
         && at(min_x + 2, min_y + ch_i / 2)[3] > 200;
 
-    // 检测是否为“透明背景 + 纯深色剪影/线稿”图标（如 ChatGPT），避免在深色毛玻璃上隐身
+    // 按主体的透明度识别深色透明线稿。半透明高光计入留白，前景亮度只采样接近原图最高不透明度的像素。
+    let background_alpha = peak_alpha / 2;
+    let foreground_alpha = (peak_alpha as u16 * 3 / 4).max(60) as u8;
     let mut trans_px = 0usize;
     let mut vis_px = 0usize;
     let mut bright_or_color_px = 0usize;
@@ -517,9 +530,9 @@ fn normalize_and_premultiply(
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let p = at(x, y);
-            if p[3] <= 18 {
+            if p[3] <= background_alpha {
                 trans_px += 1;
-            } else if p[3] >= 60 {
+            } else if p[3] >= foreground_alpha {
                 vis_px += 1;
                 let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
                 let luma = (0.114 * b + 0.587 * g + 0.299 * r) / 255.0;
@@ -561,7 +574,8 @@ fn normalize_and_premultiply(
         let card_hw = card_sz * 0.5 - card_rad;
         let card_hh = card_sz * 0.5 - card_rad;
 
-        let inner_fit = card_sz * 0.62;
+        // 主体占底板边长约三分之二，保持浅色衬底的留白紧凑。
+        let inner_fit = card_sz * 0.68;
         let iscale = (inner_fit / cw).min(inner_fit / ch);
         let dw_i = (cw * iscale).round().max(1.0) as i32;
         let dh_i = (ch * iscale).round().max(1.0) as i32;
@@ -739,6 +753,29 @@ mod tests {
     }
 
     #[test]
+    fn light_halo_does_not_hide_dark_foreground_from_card_detection() {
+        // 半透明白光覆盖线稿内外的留白，只有深色轮廓接近完全不透明。
+        let size = 64u32;
+        let mut pixels = vec![0; (size * size * 4) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                let radius = (x as f32 - 31.5).hypot(y as f32 - 31.5);
+                let idx = ((y * size + x) * 4) as usize;
+                if (17.0..=24.0).contains(&radius) {
+                    pixels[idx..idx + 4].copy_from_slice(&[35, 35, 35, 255]);
+                } else if radius <= 27.0 {
+                    pixels[idx..idx + 4].copy_from_slice(&[250, 250, 250, 115]);
+                }
+            }
+        }
+        let (out, _, _) = normalize_and_premultiply(pixels, size, size, size);
+        let center = ((32 * size + 32) * 4) as usize;
+        assert_eq!(out[center + 3], 255);
+        assert!(out[center + 2] > 220);
+        assert_eq!(out[3], 0);
+    }
+
+    #[test]
     fn colorful_transparent_icon_keeps_transparent_background() {
         let sz = 64u32;
         let mut px = vec![0u8; (sz * sz * 4) as usize];
@@ -854,5 +891,25 @@ mod tests {
         assert!(super::IconWorker::disk_cache_mtime(dir.path(), key).is_some());
         super::IconWorker::clear_disk_cache(dir.path());
         assert!(super::IconWorker::disk_cache_mtime(dir.path(), key).is_none());
+    }
+
+    #[test]
+    fn previous_icon_cache_is_replaced_by_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = r"C:\Demo\app.exe";
+        let previous = super::master_cache_path(dir.path(), key, "v5");
+        let current = super::IconWorker::cache_path(dir.path(), key, 64);
+        // 使用有效的 v5 缓存头和单个像素验证升级时的读取与清理。
+        let mut old_cache = b"WLI5".to_vec();
+        old_cache.extend_from_slice(&1u32.to_le_bytes());
+        old_cache.extend_from_slice(&1u32.to_le_bytes());
+        old_cache.extend_from_slice(&[1, 1, 1, 255]);
+        std::fs::write(&previous, old_cache).unwrap();
+        assert!(super::read_cache_file(&previous).is_none());
+        assert!(super::IconWorker::disk_cache_mtime(dir.path(), key).is_none());
+        super::write_cache_file(&current, &[2u8; 16], 2, 2);
+        super::cleanup_legacy_cache(dir.path());
+        assert!(!previous.exists());
+        assert_eq!(super::read_cache_file(&current).unwrap().0, vec![2; 16]);
     }
 }

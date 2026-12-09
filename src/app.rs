@@ -9,9 +9,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, SetBkColor, SetTextColor, UpdateWindow, AC_SRC_ALPHA, AC_SRC_OVER,
-    BLENDFUNCTION, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    PAINTSTRUCT, SRCCOPY,
+    MonitorFromPoint, MonitorFromWindow, SetBkColor, SetTextColor, UpdateWindow, AC_SRC_ALPHA,
+    AC_SRC_OVER, BLENDFUNCTION, HBRUSH, HDC, HFONT, HGDIOBJ, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::AttachThreadInput;
@@ -731,6 +731,8 @@ pub struct App {
     pub hotkey: HotkeySpec,
     pub hotkey_active: bool,
     pub visible: bool,
+    // 全屏定位期间会同步收到尺寸和 DPI 通知，定位结束后统一更新布局。
+    positioning_fullscreen: bool,
     launching_hide: bool,
     pub fading: bool,
     pub alpha: u8,
@@ -841,6 +843,7 @@ impl App {
             hotkey: HotkeySpec::default(),
             hotkey_active: false,
             visible: false,
+            positioning_fullscreen: false,
             launching_hide: false,
             fading: false,
             alpha: 255,
@@ -1213,18 +1216,12 @@ impl App {
     pub fn recommended_grid(&self) -> (i32, i32) {
         unsafe {
             let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let rc = mi.rcMonitor;
-                let w = (rc.right - rc.left).max(1);
-                let h = (rc.bottom - rc.top).max(1);
-                let scale = dpi_at_point(pt.x, pt.y) as f32 / 96.0;
-                return adaptive_grid(w, h, scale);
+            if GetCursorPos(&mut pt).is_ok() {
+                let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                if let Some(rc) = Self::monitor_bounds(mon) {
+                    let scale = dpi_at_point(pt.x, pt.y) as f32 / 96.0;
+                    return adaptive_grid(rc.right - rc.left, rc.bottom - rc.top, scale);
+                }
             }
         }
         (self.layout.cols.max(3), self.layout.rows.max(2))
@@ -1797,6 +1794,36 @@ impl App {
         }
     }
 
+    /// 获取显示器的完整物理边界，启动台覆盖范围包含任务栏。
+    fn monitor_bounds(monitor: HMONITOR) -> Option<RECT> {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetMonitorInfoW(monitor, &mut info) }
+            .as_bool()
+            .then_some(info.rcMonitor)
+    }
+
+    /// 先固定全屏窗口的物理边界，跨 DPI 时的同步通知由外层完成后统一处理。
+    fn position_fullscreen(&mut self, bounds: RECT) -> bool {
+        self.positioning_fullscreen = true;
+        let result = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        self.positioning_fullscreen = false;
+        result.is_ok()
+    }
+
+    /// 每次呼出按光标所在屏幕定位，在显示首帧前同步客户区、DPI 和渲染尺寸。
     pub fn show(&mut self) {
         if self.exiting {
             return;
@@ -1807,36 +1834,32 @@ impl App {
         }
         self.in_menu = false;
         unsafe {
+            let mut pt = POINT::default();
+            let mon = if GetCursorPos(&mut pt).is_ok() {
+                MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST)
+            };
+            let Some(bounds) = Self::monitor_bounds(mon) else { return };
+            // 全透明时跨屏定位，避免旧屏幕的布局先露出一帧。
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 0, LWA_ALPHA);
+            if !self.position_fullscreen(bounds) || !self.sync_layout() {
+                if self.visible {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), self.alpha, LWA_ALPHA);
+                }
+                return;
+            }
             if self.launching_hide {
                 let _ = KillTimer(self.hwnd, TIMER_LAUNCH_HIDE);
                 self.launching_hide = false;
             }
             self.set_click_through(false);
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            // 全屏覆盖显示器（包含任务栏区域，复刻 macOS 原生全屏启动台）
-            let rc = mi.rcMonitor;
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            let dpi = dpi_at_point(pt.x, pt.y);
-            self.scale = dpi as f32 / 96.0;
-            self.layout = compute_layout(
-                w,
-                h,
+            self.renderer.ensure_target(
+                self.hwnd,
+                self.layout.w as u32,
+                self.layout.h as u32,
                 self.scale,
-                self.settings.icon_size_dp,
-                self.settings.grid_cols,
-                self.settings.grid_rows,
             );
-            self.sync_edit_font();
-            self.refresh_search_brush();
-            self.renderer.ensure_target(self.hwnd, w as u32, h as u32, self.scale);
             self.visible = true;
             launch::set_app_visible(true);
             self.alpha = 0;
@@ -1864,18 +1887,16 @@ impl App {
             self.clamp_page();
             self.request_current_page_icons();
 
-            // 先置全透明并同步绘完首帧，再以时间基准缓动淡入，彻底消除打开瞬间的卡顿与跳帧
-            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 0, LWA_ALPHA);
+            // 窗口尺寸已经同步，保持位置和大小，绘完首帧再淡入。
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                rc.left,
-                rc.top,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            self.position_edit();
             self.invalidate();
             let _ = UpdateWindow(self.hwnd);
 
@@ -2108,7 +2129,8 @@ impl App {
         }
     }
 
-    fn relayout(&mut self) {
+    /// 从系统已应用的客户区与窗口 DPI 生成同一帧使用的布局和搜索框尺寸。
+    fn sync_layout(&mut self) -> bool {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -2116,8 +2138,9 @@ impl App {
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
         if w <= 0 || h <= 0 {
-            return;
+            return false;
         }
+        self.scale = window_dpi(self.hwnd) as f32 / 96.0;
         self.layout = compute_layout(
             w,
             h,
@@ -2129,9 +2152,22 @@ impl App {
         self.sync_edit_font();
         self.refresh_search_brush();
         self.position_edit();
+        true
+    }
+
+    /// 布局调整后同步分页和可见窗口的渲染缓冲。
+    fn relayout(&mut self) {
+        if !self.sync_layout() {
+            return;
+        }
         self.clamp_page();
         if self.visible {
-            self.renderer.ensure_target(self.hwnd, w as u32, h as u32, self.scale);
+            self.renderer.ensure_target(
+                self.hwnd,
+                self.layout.w as u32,
+                self.layout.h as u32,
+                self.scale,
+            );
             self.request_page_icons();
             self.invalidate();
         }
@@ -3146,8 +3182,21 @@ impl App {
                     DefWindowProcW(self.hwnd, msg, wparam, lparam)
                 }
             }
-            WM_SIZE | WM_DISPLAYCHANGE => {
-                self.relayout();
+            WM_SIZE => {
+                if !self.positioning_fullscreen {
+                    self.relayout();
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                // 拔插显示器或变更分辨率后，按窗口当前所在或最近剩余屏幕重新铺满。
+                if self.visible && !self.positioning_fullscreen {
+                    let mon = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+                    if let Some(bounds) = Self::monitor_bounds(mon) {
+                        self.position_fullscreen(bounds);
+                    }
+                    self.relayout();
+                }
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -3155,22 +3204,10 @@ impl App {
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                let new = lparam.0 as *const RECT;
-                unsafe {
-                    let r = *new;
-                    let dpi = hiword(wparam.0) as u32;
-                    self.scale = dpi as f32 / 96.0;
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                // 建议矩形按 DPI 比例缩放普通窗口。全屏物理边界由显示器决定，DPI 只更新内部布局。
+                if self.visible && !self.positioning_fullscreen {
+                    self.relayout();
                 }
-                self.relayout();
                 LRESULT(0)
             }
             WM_ACTIVATE => {
