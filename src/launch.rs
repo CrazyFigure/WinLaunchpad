@@ -537,7 +537,7 @@ unsafe fn snapshot_single_window(hwnd: HWND) -> Option<WindowSnapshot> {
     })
 }
 
-fn collect_candidate_windows(launcher_hwnd: HWND) -> Vec<WindowSnapshot> {
+pub(crate) fn collect_candidate_windows(launcher_hwnd: HWND) -> Vec<WindowSnapshot> {
     let mut out = Vec::new();
     let mut exe_cache: HashMap<u32, String> = HashMap::new();
     let self_pid = std::process::id();
@@ -590,7 +590,7 @@ unsafe fn window_title(hwnd: HWND) -> String {
     }
 }
 
-unsafe fn process_exe_name(pid: u32) -> String {
+pub(crate) unsafe fn process_exe_name(pid: u32) -> String {
     let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
         return String::new();
     };

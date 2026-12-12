@@ -916,6 +916,7 @@ impl App {
         self.tray = Some(tray);
         self.icons = Some(IconWorker::start(self.hwnd, self.store.icons_dir()));
         gesture::set_threshold(self.settings.gesture_threshold);
+        crate::remote::set_apps(&self.settings.remote_gesture_apps);
         self.gesture = gesture::start(self.hwnd);
         if self.settings.gestures_enabled {
             if let Some(g) = &self.gesture {

@@ -209,6 +209,12 @@ struct State {
 }
 
 impl State {
+    /// 放行整次远控拖动，并返回是否要收起上次未正常结束的本地轨迹。
+    fn begin_passthrough(&mut self) -> bool {
+        self.tracking = false;
+        std::mem::take(&mut self.hud_shown)
+    }
+
     /// 开始一次右键手势采样；若命中短时回放防回声窗口则返回 None 表示直接放行。
     fn on_rbutton_down(
         &mut self,
@@ -935,6 +941,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             if GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_MBUTTON.0 as i32) < 0 {
                 return CallNextHookEx(None, code, wparam, lparam);
             }
+            // 远控必须收到原始按下事件。清除上次丢失松开留下的轨迹，确保跨屏松开也放行。
+            if crate::remote::passthrough(mi.pt) {
+                let stale = STATE.lock().is_ok_and(|mut st| st.begin_passthrough());
+                if stale {
+                    clear_hud_snapshot(main);
+                }
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             let down_res = match STATE.lock() {
                 Ok(mut st) => st.on_rbutton_down(mi.pt, mi.flags, now_tick, || {
                     // 按下时采样当前显示器 DPI 缩放，保证不同缩放倍率屏幕下的有效行程一致
@@ -1099,6 +1113,19 @@ mod tests {
         assert!(!is_self_injected(LLMHF_INJECTED | 0x02, 0x1234));
         assert!(!is_self_injected(0, MAGIC_EXTRA));
         assert!(is_self_injected(LLMHF_INJECTED, MAGIC_EXTRA));
+    }
+
+    #[test]
+    fn remote_drag_replaces_stale_local_tracking_until_release() {
+        let mut st = State::default();
+        st.on_rbutton_down(pt(500, 500), 0, 1000, || 1.0);
+        assert!(st.on_mouse_move(pt(380, 500), 70).is_some());
+        assert!(st.begin_passthrough());
+        // 跨屏拖到本机窗口后松开，仍保留原始右键事件，下一次本机手势可正常开始。
+        assert!(st.on_mouse_move(pt(-100, 500), 70).is_none());
+        assert_eq!(st.on_rbutton_up(pt(-120, 500), 70, 1100), ReleaseOutcome::Passthrough);
+        assert_eq!(st.on_rbutton_down(pt(-120, 500), 0, 1200, || 1.0), Some(false));
+        assert!(st.on_mouse_move(pt(-250, 500), 70).is_some());
     }
 
     #[test]

@@ -20,6 +20,7 @@ mod changelog;
 mod config;
 mod folder_dialog;
 mod gesture;
+mod remote;
 mod hotkey;
 mod icons;
 mod launch;

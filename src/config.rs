@@ -139,6 +139,9 @@ pub struct Settings {
     /// 左右手势切换桌面方向是否反转（默认关闭）。
     #[serde(default)]
     pub gesture_swap_lr: bool,
+    /// 最大化或全屏时放行右键的进程名，空列表表示全部由本机识别。
+    #[serde(default = "crate::remote::default_apps")]
+    pub remote_gesture_apps: Vec<String>,
     /// 手势识别最低匹配度百分比（50..=95，默认 70）
     #[serde(default = "default_gesture_threshold")]
     pub gesture_threshold: u8,
@@ -200,6 +203,7 @@ impl Default for Settings {
             start_with_windows: true,
             gestures_enabled: true,
             gesture_swap_lr: false,
+            remote_gesture_apps: crate::remote::default_apps(),
             gesture_threshold: DEFAULT_GESTURE_THRESHOLD,
             elevate_for_admin_windows: false,
             use_wallpaper_blur: true,
@@ -472,9 +476,21 @@ mod tests {
         assert!(fresh.gestures_enabled);
         assert!(!fresh.gesture_swap_lr);
         assert!(!fresh.elevate_for_admin_windows);
+        assert_eq!(fresh.remote_gesture_apps, legacy.remote_gesture_apps);
+        assert!(legacy.remote_gesture_apps.iter().any(|name| name == "mstsc.exe"));
         assert!(legacy.gestures_enabled);
         assert!(!legacy.gesture_swap_lr);
         assert!(!legacy.elevate_for_admin_windows);
+    }
+
+    #[test]
+    fn remote_apps_preserve_custom_selection_and_empty_list() {
+        for apps in [vec![String::from("custom.exe")], Vec::new()] {
+            let settings = Settings { remote_gesture_apps: apps.clone(), ..Default::default() };
+            let json = serde_json::to_string(&settings).unwrap();
+            let loaded: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.remote_gesture_apps, apps);
+        }
     }
 
     #[test]
