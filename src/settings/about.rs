@@ -315,7 +315,7 @@ impl Layout {
             Action::ShowPopup => Some((self.details_button, "打开弹窗查看所有未安装版本的更新日志")),
             Action::ToggleAutoUpdate => Some((
                 self.auto_toggle,
-                "开启后启动时及每 4 小时自动后台检测新版本，发现更新时弹窗提示",
+                "启动约 10 秒后检查，此后每 30 分钟检查一次。发现新版本时打开更新窗口。",
             )),
             Action::DataDir => Some((self.links[2].1, "打开设置、缓存与运行日志所在目录")),
             _ => None,

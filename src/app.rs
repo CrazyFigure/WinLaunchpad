@@ -764,7 +764,7 @@ pub struct App {
     pub available_update: Option<crate::update::UpdateBundle>,
     auto_updating: bool,
     auto_notified_version: Option<String>,
-    last_auto_update_at: Option<SystemTime>,
+    next_auto_update_at: Option<SystemTime>,
     pending_update_popup: bool,
     pub exiting: bool,
     // 开合淡入与高精度动画时钟状态
@@ -786,6 +786,15 @@ pub struct App {
     // 100ms Tooltip 状态
     tip_pending: Option<(TipTarget, RECT, String)>,
     tip_visible: Option<(RECT, String)>,
+}
+
+/// 首次启动和已到期的检查均留出启动缓冲时间。
+fn auto_update_delay_ms(deadline: Option<SystemTime>, now: SystemTime) -> u32 {
+    deadline
+        .and_then(|time| time.duration_since(now).ok())
+        .unwrap_or_default()
+        .as_millis()
+        .clamp(u128::from(crate::config::AUTO_UPDATE_STARTUP_DELAY_MS), i32::MAX as u128) as u32
 }
 
 impl App {
@@ -874,7 +883,7 @@ impl App {
             available_update: None,
             auto_updating: false,
             auto_notified_version: None,
-            last_auto_update_at: None,
+            next_auto_update_at: None,
             pending_update_popup: false,
             exiting: false,
             fade_start: None,
@@ -1242,6 +1251,17 @@ impl App {
         }
     }
 
+    /// 只有成功检查且无需补弹时才回到常规周期。
+    fn schedule_auto_update(&mut self, retry: bool) {
+        let seconds = if retry {
+            crate::config::AUTO_UPDATE_RETRY_SECS
+        } else {
+            crate::config::AUTO_UPDATE_INTERVAL_SECS
+        };
+        self.next_auto_update_at = Some(SystemTime::now() + Duration::from_secs(seconds));
+        self.sync_auto_update_timer();
+    }
+
     /// 同步后台自动检测更新计时器：开启时启动后延迟检测一次，此后按固定周期轮询。
     pub fn sync_auto_update_timer(&mut self) {
         if self.hwnd.is_invalid() {
@@ -1252,22 +1272,8 @@ impl App {
             if self.exiting || !self.settings.auto_check_update || self.auto_updating {
                 return;
             }
-            let interval = Duration::from_secs(crate::config::AUTO_UPDATE_INTERVAL_SECS);
-            let startup_delay = crate::config::AUTO_UPDATE_STARTUP_DELAY_MS;
-            let delay_ms = match self.last_auto_update_at {
-                None => startup_delay,
-                Some(last) => match last.elapsed() {
-                    Ok(elapsed) if elapsed >= interval => startup_delay,
-                    Ok(elapsed) => (interval - elapsed)
-                        .as_millis()
-                        .clamp(u128::from(startup_delay), i32::MAX as u128)
-                        as u32,
-                    Err(_) => interval
-                        .as_millis()
-                        .clamp(u128::from(startup_delay), i32::MAX as u128)
-                        as u32,
-                },
-            };
+            // 恢复唤醒、开关切换时保留原定期限，避免把短期重试重置为正常周期。
+            let delay_ms = auto_update_delay_ms(self.next_auto_update_at, SystemTime::now());
             let _ = SetTimer(self.hwnd, TIMER_AUTO_UPDATE, delay_ms, None);
         }
     }
@@ -1299,7 +1305,7 @@ impl App {
         if let Err(err) = spawn {
             self.auto_updating = false;
             log::log(&format!("启动后台自动检测更新线程失败：{err}"));
-            self.sync_auto_update_timer();
+            self.schedule_auto_update(true);
         }
     }
 
@@ -1324,8 +1330,7 @@ impl App {
 
     /// 同步手动检测更新弹窗所得结果：刷新可用更新缓存、自动检测计时并通知设置窗口。
     pub fn sync_manual_update_result(&mut self, bundle: Option<crate::update::UpdateBundle>) {
-        self.last_auto_update_at = Some(SystemTime::now());
-        self.sync_auto_update_timer();
+        self.schedule_auto_update(false);
         if let Some(ref b) = bundle {
             self.auto_notified_version = Some(b.latest.version.clone());
         }
@@ -1339,37 +1344,52 @@ impl App {
         result: Result<(Option<crate::update::UpdateBundle>, crate::update::Channel), String>,
     ) {
         self.auto_updating = false;
-        self.last_auto_update_at = Some(SystemTime::now());
-        self.sync_auto_update_timer();
         if self.exiting || !self.settings.auto_check_update {
             return;
         }
         match result {
             Ok((Some(bundle), _)) => {
-                let version = bundle.latest.version.clone();
-                self.available_update = Some(bundle.clone());
+                self.available_update = Some(bundle);
                 self.notify_settings_update();
-                let popup_open = unsafe {
-                    !self.update_hwnd.is_invalid() && IsWindow(self.update_hwnd).as_bool()
-                };
-                // 同一会话内同一版本仅主动弹窗提醒一次，避免周期检测重复打扰。
-                if self.auto_notified_version.as_deref() != Some(version.as_str()) && !popup_open {
-                    self.auto_notified_version = Some(version);
-                    if self.visible || self.launching_hide {
-                        self.pending_update_popup = true;
-                    } else {
-                        crate::update_dialog::open(self, bundle);
-                    }
-                }
+                self.try_notify_update();
             }
             Ok((None, _)) => {
+                self.pending_update_popup = false;
                 self.available_update = None;
                 self.notify_settings_update();
+                self.schedule_auto_update(false);
             }
             Err(err) => {
                 log::log(&format!("自动检测更新失败：{err}"));
+                self.schedule_auto_update(true);
             }
         }
+    }
+
+    /// 启动台收起后再提醒。启动外部应用时可能跳过收起回调，此时由短周期复查补弹。
+    fn try_notify_update(&mut self) {
+        self.pending_update_popup = false;
+        let Some(bundle) = self.available_update.as_ref() else {
+            return;
+        };
+        if self.auto_notified_version.as_deref() == Some(bundle.latest.version.as_str()) {
+            self.schedule_auto_update(false);
+        } else if self.visible || self.launching_hide {
+            self.pending_update_popup = true;
+            self.schedule_auto_update(true);
+        } else if unsafe { !self.update_hwnd.is_invalid() && IsWindow(self.update_hwnd).as_bool() } {
+            // 不覆盖正在进行的手动检测或安装。
+            self.schedule_auto_update(true);
+        } else {
+            let shown = crate::update_dialog::open(self, bundle.clone());
+            self.schedule_auto_update(!shown);
+        }
+    }
+
+    /// 仅在弹窗真正显示后去重，失败和暂缓均保留后续提醒机会。
+    pub fn mark_update_shown(&mut self, version: String) {
+        self.pending_update_popup = false;
+        self.auto_notified_version = Some(version);
     }
 
     /// 同步安装/卸载事件驱动监听线程启停状态。
@@ -2061,9 +2081,7 @@ impl App {
         if allow_update_popup && self.pending_update_popup {
             self.pending_update_popup = false;
             if self.settings.auto_check_update {
-                if let Some(bundle) = self.available_update.clone() {
-                    crate::update_dialog::open(self, bundle);
-                }
+                self.try_notify_update();
             }
         }
     }
@@ -4284,6 +4302,18 @@ unsafe extern "system" fn edit_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_update_timer_preserves_retry_and_regular_deadlines() {
+        let now = SystemTime::now();
+        let retry = now + Duration::from_secs(crate::config::AUTO_UPDATE_RETRY_SECS);
+        let regular = now + Duration::from_secs(crate::config::AUTO_UPDATE_INTERVAL_SECS);
+        assert_eq!(auto_update_delay_ms(None, now), 10_000);
+        assert_eq!(auto_update_delay_ms(Some(retry), now), 300_000);
+        assert_eq!(auto_update_delay_ms(Some(regular), now), 1_800_000);
+        assert_eq!(auto_update_delay_ms(Some(regular), retry), 1_500_000);
+        assert_eq!(auto_update_delay_ms(Some(retry), regular), 10_000);
+    }
 
     fn dummy_app(id: &str, name: &str) -> AppEntry {
         AppEntry {

@@ -14,8 +14,10 @@ pub const SETTINGS_VERSION: u32 = 2;
 
 /// 默认启动后首次自动检测更新延迟（10 秒，避免与启动扫描争抢资源）。
 pub const AUTO_UPDATE_STARTUP_DELAY_MS: u32 = 10_000;
-/// 后台自动检测更新默认周期（4 小时）。
-pub const AUTO_UPDATE_INTERVAL_SECS: u64 = 4 * 3600;
+/// 后台自动检测更新默认周期（30 分钟）。
+pub const AUTO_UPDATE_INTERVAL_SECS: u64 = 30 * 60;
+/// 网络或窗口异常时提前复查，也为启动应用时暂缓的提醒提供下一次机会。
+pub const AUTO_UPDATE_RETRY_SECS: u64 = 5 * 60;
 
 fn default_true() -> bool {
     true

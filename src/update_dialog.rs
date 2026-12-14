@@ -612,9 +612,11 @@ fn hit_test_state(
 }
 
 /// 以指定初始状态创建并居中显示更新弹窗。
-fn create_dialog_window(app: &mut App, state: DialogState) {
+fn create_dialog_window(app: &mut App, state: DialogState) -> bool {
     unsafe {
-        register_class(app.hinst);
+        if !register_class(app.hinst) {
+            return false;
+        }
         app.modal += 1;
         let ptr = app as *mut App;
         let scale = dpi_scale_at_cursor();
@@ -646,6 +648,8 @@ fn create_dialog_window(app: &mut App, state: DialogState) {
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let (x, y) = centered_bounds_on_monitor(mon, cw, ch);
 
+        // 由 WM_NCCREATE 接收所有权，创建提前失败时由本地变量回收视图和字体。
+        let mut pending = Some(dlg);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("WinLaunchpadUpdate"),
@@ -658,32 +662,57 @@ fn create_dialog_window(app: &mut App, state: DialogState) {
             (*ptr).hwnd,
             None,
             (*ptr).hinst,
-            Some(Box::into_raw(dlg) as *const _),
-        )
-        .unwrap_or_default();
-        if hwnd.is_invalid() {
-            app.modal = app.modal.saturating_sub(1);
-            return;
-        }
+            Some((&mut pending as *mut Option<Box<Dlg>>).cast()),
+        );
+        let hwnd = match hwnd {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                crate::log::log(&format!("创建更新弹窗失败：{err}"));
+                app.modal = app.modal.saturating_sub(1);
+                return false;
+            }
+        };
         enable_rounded_window(hwnd);
         app.update_hwnd = hwnd;
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        if !show_dialog(hwnd, SW_SHOW) {
+            crate::log::log("更新弹窗未显示，关闭隐藏窗口以便重试");
+            let _ = DestroyWindow(hwnd);
+            return false;
+        }
         let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
+/// 显示后核对窗口状态，避免隐藏或最小化的弹窗被算作已提醒。
+fn show_dialog(hwnd: HWND, command: SHOW_WINDOW_CMD) -> bool {
+    unsafe {
+        let _ = ShowWindow(hwnd, command);
+        let visible = || IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+        if !visible() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        visible()
     }
 }
 
 /// 打开或激活更新提示弹窗，展示所有未安装版本的折叠更新日志与一键更新按钮。
-pub fn open(app: &mut App, bundle: UpdateBundle) {
-    app.clear_pending_update_popup();
+pub fn open(app: &mut App, bundle: UpdateBundle) -> bool {
+    let version = bundle.latest.version.clone();
     unsafe {
         if !app.update_hwnd.is_invalid() && IsWindow(app.update_hwnd).as_bool() {
             let boxed = Box::into_raw(Box::new(bundle)) as isize;
-            let _ = SendMessageW(app.update_hwnd, WM_APP_REFRESH_BUNDLE, WPARAM(0), LPARAM(boxed));
+            let refreshed = SendMessageW(app.update_hwnd, WM_APP_REFRESH_BUNDLE, WPARAM(0), LPARAM(boxed));
+            let shown = show_dialog(app.update_hwnd, SW_SHOW);
             let _ = SetForegroundWindow(app.update_hwnd);
-            return;
+            if shown && refreshed.0 != 0 {
+                app.mark_update_shown(version);
+                return true;
+            }
+            return false;
         }
     }
-    create_dialog_window(
+    let shown = create_dialog_window(
         app,
         DialogState::Available {
             bundle,
@@ -694,6 +723,10 @@ pub fn open(app: &mut App, bundle: UpdateBundle) {
             restarting: false,
         },
     );
+    if shown {
+        app.mark_update_shown(version);
+    }
+    shown
 }
 
 /// 从托盘右键菜单打开居中更新弹窗，立即开始检测并展示结果或触发更新。
@@ -710,9 +743,13 @@ pub fn open_check(app: &mut App) {
     create_dialog_window(app, state);
 }
 
-fn register_class(hinst: HINSTANCE) {
+fn register_class(hinst: HINSTANCE) -> bool {
     static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| unsafe {
+    // 注册失败后允许重试，只记录成功的窗口类。
+    if ONCE.get().is_some() {
+        return true;
+    }
+    unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -724,8 +761,13 @@ fn register_class(hinst: HINSTANCE) {
             lpszClassName: w!("WinLaunchpadUpdate"),
             ..Default::default()
         };
-        let _ = RegisterClassExW(&wc);
-    });
+        if RegisterClassExW(&wc) == 0 {
+            crate::log::log(&format!("注册更新弹窗失败：{}", windows::core::Error::from_win32()));
+            return false;
+        }
+    }
+    let _ = ONCE.set(());
+    true
 }
 
 fn update_tip(dlg: &mut Dlg, l: &UpdateLayout, hit: Hit) {
@@ -1014,10 +1056,12 @@ fn paint_dlg(dlg: &mut Dlg) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = lparam.0 as *const CREATESTRUCTW;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
-        if !(*cs).lpCreateParams.is_null() {
-            (*((*cs).lpCreateParams as *mut Dlg)).hwnd = hwnd;
-        }
+        let pending = (*cs).lpCreateParams as *mut Option<Box<Dlg>>;
+        let Some(mut dlg) = pending.as_mut().and_then(Option::take) else {
+            return LRESULT(0);
+        };
+        dlg.hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(dlg) as isize);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dlg;
     if ptr.is_null() {
@@ -1088,6 +1132,8 @@ fn handle(
                         dlg.sync_window_size();
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                    // 告知调用方本次版本已被接收，安装中未切换的版本不能去重。
+                    return LRESULT(1);
                 }
                 LRESULT(0)
             }
@@ -1312,6 +1358,21 @@ fn handle(
 mod tests {
     use super::*;
     use crate::update::{Release, ReleaseNote, ReleaseSection};
+
+    #[test]
+    fn hidden_update_window_is_restored_before_notification() {
+        unsafe {
+            // 在屏幕外验证原生显示状态，不干扰当前前台应用。
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!(""),
+                WS_POPUP, -30000, -30000, 100, 100, None, None, hinstance(), None,
+            ).unwrap();
+            let shown = show_dialog(hwnd, SW_HIDE);
+            let _ = DestroyWindow(hwnd);
+            assert!(shown);
+            assert!(!show_dialog(hwnd, SW_HIDE));
+        }
+    }
 
     fn sample_bundle() -> UpdateBundle {
         UpdateBundle {
