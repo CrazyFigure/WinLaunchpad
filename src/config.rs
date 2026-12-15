@@ -144,6 +144,9 @@ pub struct Settings {
     /// 最大化或全屏时放行右键的进程名，空列表表示全部由本机识别。
     #[serde(default = "crate::remote::default_apps")]
     pub remote_gesture_apps: Vec<String>,
+    /// 旧版配置缺少此标记，首次加载时补齐预设，之后尊重手动取消。
+    #[serde(default)]
+    pub remote_presets_migrated: bool,
     /// 手势识别最低匹配度百分比（50..=95，默认 70）
     #[serde(default = "default_gesture_threshold")]
     pub gesture_threshold: u8,
@@ -206,6 +209,7 @@ impl Default for Settings {
             gestures_enabled: true,
             gesture_swap_lr: false,
             remote_gesture_apps: crate::remote::default_apps(),
+            remote_presets_migrated: true,
             gesture_threshold: DEFAULT_GESTURE_THRESHOLD,
             elevate_for_admin_windows: false,
             use_wallpaper_blur: true,
@@ -380,6 +384,10 @@ impl Store {
         let mut s = Store::read_json::<Settings>(&p, "设置")
             .or_else(|| Store::read_json::<Settings>(&self.bak_of(&p), "设置备份"))
             .unwrap_or_default();
+        if !s.remote_presets_migrated {
+            crate::remote_apps::enable_presets(&mut s.remote_gesture_apps);
+            s.remote_presets_migrated = true;
+        }
         if !s.hidden.is_empty() {
             for id in std::mem::take(&mut s.hidden) {
                 s.app_overrides.entry(id).or_insert(false);
@@ -483,6 +491,29 @@ mod tests {
         assert!(legacy.gestures_enabled);
         assert!(!legacy.gesture_swap_lr);
         assert!(!legacy.elevate_for_admin_windows);
+    }
+
+    #[test]
+    fn upgrade_enables_all_remote_presets_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        std::fs::write(store.settings_path(), r#"{"remote_gesture_apps":["ToDesk.EXE","custom.exe"]}"#).unwrap();
+        let mut cfg = store.load_settings();
+        let apps = &mut cfg.remote_gesture_apps;
+        let presets = crate::remote_apps::default_apps();
+        assert_eq!(apps.len(), presets.len() + 1);
+        assert!(apps.iter().any(|n| n == "custom.exe"));
+        for exe in presets {
+            assert!(apps.iter().any(|n| n.eq_ignore_ascii_case(&exe)), "{exe}");
+        }
+
+        // 手动取消后再保存、重启，不能把它重新勾上。
+        crate::remote_apps::toggle(apps, "rustdesk.exe");
+        assert!(store.save_settings(&cfg));
+        let loaded = store.load_settings();
+        assert!(!loaded.remote_gesture_apps.iter().any(|n| n == "rustdesk.exe"));
+        assert!(loaded.remote_gesture_apps.iter().any(|n| n == "uuremote.exe"));
+        assert!(loaded.remote_gesture_apps.iter().any(|n| n == "sunloginremote.exe"));
     }
 
     #[test]

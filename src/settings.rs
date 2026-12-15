@@ -1,4 +1,4 @@
-﻿//! 设置窗口：左侧多标签导航（图标管理 / 常规设置 / 扫描刷新 / 鼠标手势 / 远程控制 / 关于），
+﻿//! 设置窗口：左侧多标签导航（图标管理 / 常规设置 / 扫描刷新 / 鼠标手势 / 远程控制适配 / 关于），
 //! 所有修改实时生效并持久化，支持大类分组 + 右侧树形展开管理应用、网格行列与图标档位调节。
 
 mod about;
@@ -423,7 +423,7 @@ impl Dlg {
             (Tab::General, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap), right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 2 + tab_gap }, "常规设置"),
             (Tab::Refresh, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 2, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 3 + tab_gap * 2 }, "扫描刷新"),
             (Tab::Gestures, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 3, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 4 + tab_gap * 3 }, "鼠标手势"),
-            (Tab::Remote, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 4, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 5 + tab_gap * 4 }, "远程控制"),
+            (Tab::Remote, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 4, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 5 + tab_gap * 4 }, "远程控制适配"),
             (Tab::About, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 5, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 6 + tab_gap * 5 }, "关于"),
         ];
 
@@ -1868,7 +1868,7 @@ fn paint_dlg(dlg: &mut Dlg, app: &App) {
         Tab::Folders => "图标管理",
         Tab::Refresh => "扫描刷新",
         Tab::Gestures => "鼠标手势",
-        Tab::Remote => "远程控制",
+        Tab::Remote => "远程控制适配",
         Tab::About => "关于 WinLaunchpad",
     };
     let pt_rc = RECT { left: l.sidebar_w + (22.0 * s) as i32, top: 0, right: l.close_btn.left - (12.0 * s) as i32, bottom: l.header_h };
