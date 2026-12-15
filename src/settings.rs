@@ -1,7 +1,8 @@
-﻿//! 设置窗口：左侧多标签导航（图标管理 / 常规设置 / 扫描刷新 / 鼠标手势 / 关于），
+﻿//! 设置窗口：左侧多标签导航（图标管理 / 常规设置 / 扫描刷新 / 鼠标手势 / 远程控制 / 关于），
 //! 所有修改实时生效并持久化，支持大类分组 + 右侧树形展开管理应用、网格行列与图标档位调节。
 
 mod about;
+mod remote;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -47,6 +48,7 @@ enum Tab {
     Folders,
     Refresh,
     Gestures,
+    Remote,
     About,
 }
 
@@ -113,6 +115,7 @@ enum ScrollArea {
     Categories,
     Apps,
     Changelog,
+    Remote,
 }
 
 /// 记录正在拖动的列表和滑块内的抓取位置。
@@ -175,6 +178,7 @@ enum Hit {
     ToggleGesture,
     ToggleGestureSwap,
     RemoteApps,
+    RemoteRow(usize),
     ToggleGestureAdmin,
     GestureThreshDef,
     GestureThreshDec,
@@ -212,6 +216,8 @@ struct Dlg {
     checked_items: Vec<CheckedRowItem>,
     expanded_folders: HashSet<String>,
     tree_rows: Vec<TreeRow>,
+    remote_choices: Vec<String>,
+    remote_scroll: usize,
     cat_scroll: usize,
     app_scroll: usize,
     show_expired: bool,
@@ -233,7 +239,7 @@ struct Layout {
     header_h: i32,
     footer_h: i32,
     close_btn: RECT,
-    tabs: [(Tab, RECT, &'static str); 5],
+    tabs: [(Tab, RECT, &'static str); 6],
     rescan_btn: RECT,
     expired_btn: RECT,
     // Tab General
@@ -302,8 +308,7 @@ struct Layout {
     gesture_row4: RECT,
     gesture_admin_toggle: RECT,
     gesture_cards: [RECT; 5],
-    remote_card: RECT,
-    remote_btn: RECT,
+    remote: remote::RemoteLayout,
     // Tab Refresh
     refresh_timer_card: RECT,
     refresh_interval_row: RECT,
@@ -343,6 +348,7 @@ impl ScrollArea {
         match self {
             Self::Categories => l.folder_scroll_rc,
             Self::Apps => l.app_scroll_rc,
+            Self::Remote => l.remote.track,
             Self::Changelog => l.about.scrollbar_track(),
         }
     }
@@ -417,7 +423,8 @@ impl Dlg {
             (Tab::General, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap), right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 2 + tab_gap }, "常规设置"),
             (Tab::Refresh, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 2, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 3 + tab_gap * 2 }, "扫描刷新"),
             (Tab::Gestures, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 3, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 4 + tab_gap * 3 }, "鼠标手势"),
-            (Tab::About, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 4, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 5 + tab_gap * 4 }, "关于"),
+            (Tab::Remote, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 4, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 5 + tab_gap * 4 }, "远程控制"),
+            (Tab::About, RECT { left: s(12.0), top: tab_top0 + (tab_h + tab_gap) * 5, right: sidebar_w - s(12.0), bottom: tab_top0 + tab_h * 6 + tab_gap * 5 }, "关于"),
         ];
 
         let fy = h - footer_h + (footer_h - s(32.0)) / 2;
@@ -569,13 +576,11 @@ impl Dlg {
         let g1 = RECT { left: g0.right + g_gap, top: g_top, right: g0.right + g_gap + card_w3, bottom: g_top + card_h };
         let g2 = RECT { left: g1.right + g_gap, top: g_top, right: content.right, bottom: g_top + card_h };
         let g_top2 = g_top + card_h + g_gap;
-        let g3 = RECT { left: content.left, top: g_top2, right: content.left + card_w3, bottom: g_top2 + card_h };
-        let g4 = RECT { left: g3.right + g_gap, top: g_top2, right: g3.right + g_gap + card_w3, bottom: g_top2 + card_h };
+        // 第二排两张手势卡平分可用宽度。
+        let g3 = RECT { left: content.left, top: g_top2, right: content.left + (cw - g_gap) / 2, bottom: g_top2 + card_h };
+        let g4 = RECT { left: g3.right + g_gap, right: content.right, ..g3 };
         let gesture_cards = [g0, g1, g2, g3, g4];
-        // 使用第二行空余位置，不改变已有手势卡的布局。
-        let remote_card = RECT { left: g2.left, right: g2.right, ..g4 };
-        let remote_btn = RECT { left: g2.left + s(22.0), right: g2.right - s(22.0),
-            top: g4.bottom - s(46.0), bottom: g4.bottom - s(14.0) };
+        let remote = remote::RemoteLayout::new(content, self.scale);
 
         // Tab Refresh（定时扫描间隔 6 档 + 呼出刷新 + 事件驱动监听 + 图标缓存同步 + 运行状态）
         let r_rh = s(48.0);
@@ -623,7 +628,7 @@ impl Dlg {
             gesture_card, gesture_row1, gesture_toggle, gesture_row2, gesture_swap_toggle,
             gesture_row3, gesture_thresh_def_btn, gesture_thresh_dec_btn, gesture_thresh_val_rc, gesture_thresh_inc_btn,
             gesture_row4, gesture_admin_toggle,
-            gesture_cards, remote_card, remote_btn,
+            gesture_cards, remote,
             refresh_timer_card, refresh_interval_row, refresh_interval_presets, refresh_on_show_row, refresh_on_show_toggle,
             refresh_event_card, refresh_event_row, refresh_event_toggle, refresh_icons_row, refresh_icons_toggle,
             refresh_status_card, refresh_rebuild_btn, refresh_reset_btn,
@@ -1094,6 +1099,7 @@ impl Dlg {
             ScrollArea::Categories => (self.cat_scroll, self.categories.len(), l.folder_vis),
             ScrollArea::Apps if self.show_expired => (self.expired_scroll, self.expired_list.len(), l.exp_vis),
             ScrollArea::Apps => (self.app_scroll, self.tree_rows.len(), l.app_vis),
+            ScrollArea::Remote => (self.remote_scroll, self.remote_choices.len(), l.remote.visible),
             ScrollArea::Changelog => self.about.scroll_metrics(&l.about, self.target.mem_dc, self.font_body),
         };
         Scrollbar::new(area.track(l), total, visible, self.scale).map(|bar| (bar, offset))
@@ -1103,6 +1109,7 @@ impl Dlg {
     fn scrollbar_at(&self, l: &Layout, x: i32, y: i32) -> Option<ScrollArea> {
         let areas: &[ScrollArea] = match self.tab {
             Tab::Folders => &[ScrollArea::Categories, ScrollArea::Apps],
+            Tab::Remote => &[ScrollArea::Remote],
             Tab::About => &[ScrollArea::Changelog],
             _ => &[],
         };
@@ -1139,6 +1146,7 @@ impl Dlg {
                 self.app_scroll = offset;
                 self.request_visible_app_icons(app, l);
             }
+            ScrollArea::Remote => self.remote_scroll = offset,
             ScrollArea::Changelog => self.about.set_scroll_offset(offset),
         }
         true
@@ -1388,15 +1396,14 @@ impl Dlg {
                 if inside(&l.gesture_admin_toggle, x, y) || inside(&l.gesture_row4, x, y) {
                     return Hit::ToggleGestureAdmin;
                 }
-                if inside(&l.remote_btn, x, y) {
-                    return Hit::RemoteApps;
-                }
                 for (i, r) in l.gesture_cards.iter().enumerate() {
                     if inside(r, x, y) {
                         return Hit::GestureCard(i);
                     }
                 }
             }
+            Tab::Remote if y >= l.header_h => return l.remote.hit(self, x, y),
+            Tab::Remote => {}
             Tab::About => {
                 if let Some(action) = l.about.hit(&self.about, self.target.mem_dc, self.font_body, x, y) {
                     return Hit::About(action);
@@ -1461,6 +1468,8 @@ fn open_tab(app: &mut App, initial_tab: Tab) {
             checked_items: Vec::new(),
             expanded_folders: HashSet::new(),
             tree_rows: Vec::new(),
+            remote_choices: Vec::new(),
+            remote_scroll: 0,
             cat_scroll: 0,
             app_scroll: 0,
             show_expired: false,
@@ -1712,8 +1721,8 @@ fn update_tip(dlg: &mut Dlg, app: &App, l: &Layout, hit: Hit) {
             ))
         }
         Hit::RemoteApps => Some((
-            Hit::RemoteApps, l.remote_btn,
-            "勾选当前打开的远控应用。最大化或全屏时由远端识别右键手势，远端需启用手势功能".into(),
+            Hit::RemoteApps, l.remote.button,
+            "从文件添加远控程序，可多选。规则对同名进程生效".into(),
         )),
         Hit::GestureCard(idx) => {
             let specs = gesture_card_specs(app.settings.gesture_swap_lr, &app.hotkey.display());
@@ -1821,6 +1830,13 @@ fn draw_sidebar_icon(sf: &mut Surface, tab: Tab, cx: f32, cy: f32, active: bool,
             sf.thick_line(cx - 1.5 * s, cy - 4.0 * s, cx + 2.5 * s, cy + 2.5 * s, sw, c);
             sf.thick_line(cx + 2.5 * s, cy + 2.5 * s, cx + 6.5 * s, cy - 3.5 * s, sw, c);
         }
+        Tab::Remote => {
+            let screen = RECT { left: (cx - 7.0*s) as i32, top: (cy - 6.0*s) as i32,
+                right: (cx + 7.0*s) as i32, bottom: (cy + 3.0*s) as i32 };
+            sf.stroke_rrect(&screen, 2.0*s, sw, c);
+            sf.thick_line(cx, cy + 3.0*s, cx, cy + 6.0*s, sw, c);
+            sf.thick_line(cx - 3.0*s, cy + 6.0*s, cx + 3.0*s, cy + 6.0*s, sw, c);
+        }
         Tab::About => {
             sf.stroke_circle(cx, cy, 6.5 * s, sw, c);
             sf.fill_circle(cx, cy - 2.6 * s, 1.1 * s, c);
@@ -1852,6 +1868,7 @@ fn paint_dlg(dlg: &mut Dlg, app: &App) {
         Tab::Folders => "图标管理",
         Tab::Refresh => "扫描刷新",
         Tab::Gestures => "鼠标手势",
+        Tab::Remote => "远程控制",
         Tab::About => "关于 WinLaunchpad",
     };
     let pt_rc = RECT { left: l.sidebar_w + (22.0 * s) as i32, top: 0, right: l.close_btn.left - (12.0 * s) as i32, bottom: l.header_h };
@@ -1904,6 +1921,7 @@ fn paint_dlg(dlg: &mut Dlg, app: &App) {
         Tab::Folders => paint_tab_folders(dlg, app, &l, &mut sf, dc, s),
         Tab::Refresh => paint_tab_refresh(dlg, app, &l, &mut sf, dc, s),
         Tab::Gestures => paint_tab_gestures(dlg, app, &l, &mut sf, dc, s),
+        Tab::Remote => remote::paint(dlg, &app.settings.remote_gesture_apps, &l, &mut sf, dc),
         Tab::About => about::paint(dlg, app, &l.about, &mut sf, dc),
     }
     // 图标管理的三种右栏列表共用同一个滑块，统一在列表内容绘制完后叠加。
@@ -2714,36 +2732,6 @@ fn paint_tab_refresh(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: win
     );
 }
 
-/// 正在运行的窗口优先，已关闭的自选应用和内置项也可随时取消或重新勾选。
-unsafe fn choose_remote_app(hwnd: HWND, selected: &[String]) -> Option<String> {
-    let mut running: Vec<_> = crate::launch::collect_candidate_windows(hwnd)
-        .into_iter().map(|w| w.exe_name).filter(|name| !name.is_empty()).collect();
-    running.sort();
-    running.dedup();
-    let mut others = crate::remote::default_apps();
-    others.extend_from_slice(selected);
-    others.sort();
-    others.dedup();
-    others.retain(|name| !running.contains(name));
-    let split = running.len();
-    running.extend(others);
-
-    let mut point = POINT::default();
-    GetCursorPos(&mut point).ok()?;
-    let menu = CreatePopupMenu().ok()?;
-    for (idx, name) in running.iter().enumerate() {
-        if idx == split && idx > 0 {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        let flags = if selected.contains(name) { MF_CHECKED } else { MF_UNCHECKED };
-        let label = wide(name.replace('&', "&&"));
-        let _ = AppendMenuW(menu, flags | MF_STRING, idx + 1, PCWSTR(label.as_ptr()));
-    }
-    let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, hwnd, None).0;
-    let _ = DestroyMenu(menu);
-    running.get(id.checked_sub(1)? as usize).cloned()
-}
-
 fn paint_tab_gestures(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: windows::Win32::Graphics::Gdi::HDC, s: f32) {
     sf.fill_rrect(&l.gesture_card, 10.0 * s, rgb(0xF8FAFC, 1.0));
     sf.stroke_rrect(&l.gesture_card, 10.0 * s, 1.0, rgb(0xE2E8F0, 1.0));
@@ -2781,16 +2769,6 @@ fn paint_tab_gestures(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: wi
     );
 
     let specs = gesture_card_specs(app.settings.gesture_swap_lr, &app.hotkey.display());
-    let card = l.remote_card;
-    sf.fill_rrect(&card, 10.0 * s, rgb(0xFFFFFF, 1.0));
-    sf.stroke_rrect(&card, 10.0 * s, (1.1 * s).max(1.0), rgb(0xE2E8F0, 1.0));
-    let title = RECT { top: card.top + (14.0 * s) as i32, bottom: card.top + (40.0 * s) as i32, ..card };
-    let hint = RECT { top: title.bottom, bottom: card.top + (64.0 * s) as i32, ..card };
-    draw_text(dc, "远控手势", dlg.font_section, &title, rgb(0x111827, 1.0), TextAlign::Center, true, false);
-    draw_text(dc, "最大化或全屏时交给远端", dlg.font_sub, &hint, rgb(0x64748B, 1.0), TextAlign::Center, true, false);
-    draw_button(sf, dc, &l.remote_btn, "选择应用…", dlg.font_btn, BtnStyle::Secondary,
-        dlg.hover == Hit::RemoteApps, dlg.pressed == Hit::RemoteApps, s);
-
     for (i, spec) in specs.iter().enumerate() {
         let cr = &l.gesture_cards[i];
         let hov = dlg.hover == Hit::GestureCard(i);
@@ -3102,6 +3080,16 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         dlg.hover = dlg.hit_test(&l, pt.x, pt.y);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                } else if dlg.tab == Tab::Remote {
+                    let l = dlg.layout();
+                    let mut pt = POINT { x: get_x_lparam(lparam.0), y: get_y_lparam(lparam.0) };
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    let max = dlg.remote_choices.len().saturating_sub(l.remote.visible);
+                    let step = if get_wheel_delta(wparam.0) > 0 { -2 } else { 2 };
+                    dlg.remote_scroll = dlg.remote_scroll.saturating_add_signed(step).min(max);
+                    dlg.cancel_tooltip();
+                    dlg.hover = dlg.hit_test(&l, pt.x, pt.y);
+                    let _ = InvalidateRect(hwnd, None, false);
                 } else if dlg.tab == Tab::Folders {
                     dlg.cancel_tooltip();
                     let l = dlg.layout();
@@ -3185,6 +3173,9 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             dlg.capture_hk = false;
                             dlg.hk_msg = None;
                             dlg.sync_search_edit_pos();
+                            if t == Tab::Remote {
+                                dlg.refresh_remote(&app.settings.remote_gesture_apps);
+                            }
                             if t == Tab::Folders {
                                 dlg.request_visible_app_icons(app, &l);
                             }
@@ -3504,18 +3495,9 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             app.apply_gestures(next);
                             app.store.save_settings(&app.settings);
                         }
-                        Hit::RemoteApps => {
+                        Hit::RemoteApps | Hit::RemoteRow(_) => {
                             dlg.cancel_tooltip();
-                            if let Some(name) = choose_remote_app(hwnd, &app.settings.remote_gesture_apps) {
-                                let apps = &mut app.settings.remote_gesture_apps;
-                                if apps.contains(&name) {
-                                    apps.retain(|item| item != &name);
-                                } else {
-                                    apps.push(name);
-                                }
-                                crate::remote::set_apps(apps);
-                                app.store.save_settings(&app.settings);
-                            }
+                            dlg.change_remote(hit, app, &l.remote);
                         }
                         Hit::ToggleGestureSwap => {
                             app.settings.gesture_swap_lr = !app.settings.gesture_swap_lr;

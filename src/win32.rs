@@ -273,13 +273,21 @@ pub fn open_shell_path(verb: &str, file: &str, params: Option<&str>) {
 
 /// 打开多文件选择对话框，返回选中的 `.exe` / `.lnk` 路径列表。
 pub fn pick_app_files(owner: HWND) -> Vec<PathBuf> {
+    pick_program_files(owner, "程序 (*.exe;*.lnk)\0*.exe;*.lnk\0所有文件 (*.*)\0*.*\0\0")
+}
+
+/// 远控按进程文件名识别，不接收快捷方式名。
+pub fn pick_remote_files(owner: HWND) -> Vec<PathBuf> {
+    pick_program_files(owner, "程序 (*.exe)\0*.exe\0\0")
+}
+
+fn pick_program_files(owner: HWND, filter: &str) -> Vec<PathBuf> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
         OPENFILENAMEW,
     };
     let mut buf = vec![0u16; 16384];
-    let filter = "程序 (*.exe;*.lnk)\0*.exe;*.lnk\0所有文件 (*.*)\0*.*\0\0";
     let wfilter: Vec<u16> = filter.encode_utf16().collect();
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

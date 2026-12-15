@@ -504,11 +504,8 @@ impl Surface {
         let pad = radius.ceil() as i32 + 1;
         let inner_top = r.top + pad;
         let inner_bot = r.bottom - pad;
-        let inner_left = r.left + pad;
-        let inner_right = r.right - pad;
-
-        // 中心大块区域直接填充，无需逐像素算 SDF
-        if inner_top < inner_bot && inner_left < inner_right {
+        // 窄滑块没有横向内接区，但中段仍有完整宽度，须与下方跳过的像素一致。
+        if inner_top < inner_bot && r.right - r.left > 2 {
             let core = RECT {
                 left: r.left + 1,
                 top: inner_top,
@@ -1818,7 +1815,7 @@ impl Scrollbar {
     pub fn draw(&self, surface: &mut Surface, offset: usize, highlighted: bool) {
         let r = self.thumb(offset);
         let w = (r.right - r.left) as f32;
-        let c = if highlighted { rgb(0x94A3B8, 0.9) } else { rgb(0xCBD5E1, 0.8) };
+        let c = if highlighted { rgb(0x375D91, 1.0) } else { rgb(0x64748B, 0.94) };
         surface.fill_rrect(&r, w * 0.5, c);
     }
 }
@@ -2509,6 +2506,21 @@ pub fn draw_gesture_glyph(surface: &mut Surface, cx: f32, cy: f32, size: f32, gl
 
 #[cfg(test)]
 mod tests {
+    /// 胶囊中段和端点都应实心，覆盖奇偶像素宽度。
+    #[test]
+    fn narrow_thumb_has_solid_center() {
+        for width in 3..=12 {
+            let mut pixels = [0u32; 16 * 64];
+            let mut sf = super::Surface { w: 16, h: 64, ptr: pixels.as_mut_ptr(), clip: None };
+            sf.fill_rrect(&windows::Win32::Foundation::RECT {
+                left: 1, top: 1, right: 1 + width, bottom: 63,
+            }, width as f32 / 2.0, super::rgb(0x64748B, 1.0));
+            for y in 3..61 {
+                assert_eq!(pixels[y * 16 + 1 + width as usize / 2] & 0xffffff, 0x64748B);
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

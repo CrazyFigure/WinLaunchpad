@@ -44,14 +44,17 @@ const MENU_PAD_Y_DP: f32 = 5.0;
 const MENU_ITEM_H_DP: f32 = 28.0;
 const MENU_ITEM_GAP_DP: f32 = 2.0;
 const MENU_TEXT_PAD_X_DP: f32 = 12.0;
-const MENU_EXTRA_RIGHT_DP: f32 = 16.0;
+const MENU_ICON_SPACE_DP: f32 = 23.0;
 const MENU_MIN_W_DP: f32 = 136.0;
 const MENU_FONT_DP: f32 = 13.0;
 const MENU_ITEM_RADIUS_DP: f32 = 5.0;
 const MENU_BORDER_RADIUS_DP: f32 = 8.0;
 
+use crate::menu_icon::Icon;
+
 #[derive(Clone, Copy)]
 struct TrayMenuItem {
+    icon: Icon,
     cmd: u32,
     label: &'static str,
 }
@@ -60,24 +63,29 @@ fn build_menu_items(visible: bool) -> [TrayMenuItem; 5] {
     [
         TrayMenuItem {
             cmd: CMD_TOGGLE,
+            icon: if visible { Icon::Collapse } else { Icon::Grid },
             label: if visible { "收起启动台" } else { "打开启动台" },
         },
         TrayMenuItem {
             cmd: CMD_RESCAN,
+            icon: Icon::Refresh,
             label: "刷新应用图标",
         },
         // 将检测更新置于设置上方，方便直接触发版本检查与更新弹窗
         TrayMenuItem {
             cmd: CMD_CHECK_UPDATE,
+            icon: Icon::Update,
             label: "检测更新",
         },
         // 托盘菜单仅保留常用操作入口，开机启动统一归入设置页管理
         TrayMenuItem {
             cmd: CMD_SETTINGS,
+            icon: Icon::Settings,
             label: "设置",
         },
         TrayMenuItem {
             cmd: CMD_EXIT,
+            icon: Icon::Exit,
             label: "退出",
         },
     ]
@@ -102,10 +110,10 @@ impl MenuLayout {
         let item_h = (MENU_ITEM_H_DP * scale).round().max(1.0) as i32;
         let gap = (MENU_ITEM_GAP_DP * scale).round() as i32;
         let tpx = (MENU_TEXT_PAD_X_DP * scale).round() as i32;
-        let extra_r = (MENU_EXTRA_RIGHT_DP * scale).round() as i32;
+        let icon_space = (MENU_ICON_SPACE_DP * scale).round() as i32;
         let min_w = (MENU_MIN_W_DP * scale).round() as i32;
 
-        let w = (max_text_w + (px + tpx) * 2 + extra_r).max(min_w);
+        let w = (max_text_w + (px + tpx) * 2 + icon_space).max(min_w);
         let h = py * 2 + item_h * count as i32 + gap * count.saturating_sub(1) as i32;
 
         let mut item_rects = Vec::with_capacity(count);
@@ -189,8 +197,14 @@ fn render_menu_surface(
         } else if active_idx == Some(i) {
             sf.fill_rrect(ir, layout.item_radius, rgb(0xEFEFEF, 1.0));
         }
+        let color = if pressed_idx == Some(i) || active_idx == Some(i) {
+            rgb(0x1559AE, 1.0)
+        } else {
+            rgb(0x37475F, 1.0)
+        };
+        item.icon.draw(sf, ir, scale, color);
         let tr = RECT {
-            left: ir.left + layout.text_pad_x,
+            left: ir.left + layout.text_pad_x + (MENU_ICON_SPACE_DP * scale).round() as i32,
             top: ir.top,
             right: ir.right - layout.text_pad_x,
             bottom: ir.bottom,

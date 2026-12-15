@@ -566,7 +566,7 @@ pub struct ContextMenu {
 
 impl ContextMenu {
     pub fn build(x: i32, y: i32, bounds_w: i32, bounds_h: i32, items: Vec<ContextItem>, scale: f32) -> Self {
-        let w = (164.0 * scale).round() as i32;
+        let w = (180.0 * scale).round() as i32;
         let pad_y = (6.0 * scale).round() as i32;
         let row_h = (32.0 * scale).round() as i32;
         let h = pad_y * 2 + row_h * items.len() as i32;
@@ -1735,7 +1735,7 @@ impl Renderer {
                 surface.fill_rrect(ir, 6.0 * s, hbg);
             }
             let tr = RECT {
-                left: ir.left + (12.0 * s) as i32,
+                left: ir.left + (35.0 * s) as i32,
                 top: ir.top,
                 right: ir.right - (12.0 * s) as i32,
                 bottom: ir.bottom,
@@ -1745,6 +1745,23 @@ impl Renderer {
             } else {
                 C_TEXT
             };
+            // 复用文字的危险色和悬停色，深色半透明面板上保持对比度。
+            use crate::menu_icon::Icon;
+            let icon = match item.cmd {
+                ContextCmd::Open => Icon::Open,
+                ContextCmd::OpenLocation => Icon::Location,
+                ContextCmd::Remove => Icon::Remove,
+                ContextCmd::Add => Icon::Add,
+                ContextCmd::Rescan => Icon::Refresh,
+                ContextCmd::Settings => Icon::Settings,
+                ContextCmd::NewFolder => Icon::NewFolder,
+                ContextCmd::OpenFolder => Icon::Folder,
+                ContextCmd::RenameFolder => Icon::Rename,
+                ContextCmd::DeleteFolder => Icon::Delete,
+                ContextCmd::RemoveFromFolder => Icon::MoveOut,
+                ContextCmd::CloseFolder => Icon::Close,
+            };
+            icon.draw(surface, ir, s, tc);
             draw_text(dc, item.label, self.fonts.menu, &tr, tc, TextAlign::Left, false, false);
         }
     }

@@ -8,36 +8,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetWindowRect, GetWindowThreadProcessId, IsZoomed, WindowFromPoint, GA_ROOT,
 };
 
-/// 只匹配控制端进程名，不按标题猜测，避免浏览器中的同名网页误触发。
-pub fn default_apps() -> Vec<String> {
-    [
-        "mstsc.exe",
-        "msrdc.exe",
-        "todesk.exe",
-        "todesk_remote.exe",
-        "sunloginclient.exe",
-        "sunloginremote.exe",
-        "uuremote.exe",
-        "uuremoteclient.exe",
-        "rustdesk.exe",
-        "anydesk.exe",
-        "teamviewer.exe",
-        "teamviewer_desktop.exe",
-        "raylink.exe",
-        "vncviewer.exe",
-        "tvnviewer.exe",
-        "parsecd.exe",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
-}
+pub use crate::remote_apps::default_apps;
 
 // 设置线程只替换列表，钩子线程不读文件、不枚举进程。
 static APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn set_apps(apps: &[String]) {
-    let names = apps.to_vec();
+    let names = apps.iter().map(|n| n.to_lowercase()).collect();
     if let Ok(mut current) = APPS.lock() {
         *current = names;
     }
